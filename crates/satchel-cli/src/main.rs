@@ -59,20 +59,26 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
+/// JSON 的键总按字母排列。和界面一起编译时 GPUI 会打开 serde_json 的 `preserve_order`，不排就会跟着编译方式变。
+fn sorted(mut value: Value) -> Value {
+    value.sort_all_objects();
+    value
+}
+
 /// 错误和提示都写到标准错误。JSON 模式下合成一个对象，方便解析。
 fn report_problems(json: bool, failure: Option<&Failure>, alerts: &[Warning]) {
     if json {
         let mut value = json!({});
         if let Some(Failure { error, completed }) = failure {
             value["error"] = json!({ "code": error.code(), "message": error.to_string() });
-            if let Some((_, done)) = completed {
-                value["completed"] = done.clone();
+            if let Some(completed) = completed {
+                value["completed"] = completed.1.clone();
             }
         }
         if !alerts.is_empty() {
             value["warnings"] = warnings_json(alerts);
         }
-        eprintln!("{value}");
+        eprintln!("{}", sorted(value));
         return;
     }
     for alert in alerts.iter().take(MAX_ALERTS) {
@@ -82,8 +88,8 @@ fn report_problems(json: bool, failure: Option<&Failure>, alerts: &[Warning]) {
         eprintln!("提示：还有 {} 条同类提示没有显示；加 --json 可看到全部", alerts.len() - MAX_ALERTS);
     }
     if let Some(Failure { error, completed }) = failure {
-        if let Some((text, _)) = completed {
-            eprintln!("下面这些已经完成，之后停止：\n{text}");
+        if let Some(completed) = completed {
+            eprintln!("下面这些已经完成，之后停止：\n{}", completed.0);
         }
         // 错误信息本身可以有多行，每行里的控制字符仍要转义。
         let message: Vec<String> = error.to_string().lines().map(printable).collect();
@@ -103,7 +109,7 @@ fn current_dir() -> Result<PathBuf> {
 struct Failure {
     error: Error,
     /// 一次处理多个文件时，出错之前已经完成的部分。
-    completed: Option<(String, Value)>,
+    completed: Option<Box<(String, Value)>>,
 }
 
 impl From<Error> for Failure {
@@ -141,7 +147,7 @@ impl Output {
         let mut out = io::stdout().lock();
         match self {
             Output::Report(_, value) | Output::Listing { value, .. } | Output::Content(_, value) if json => {
-                writeln!(out, "{value:#}")?
+                writeln!(out, "{:#}", sorted(value))?
             }
             Output::Report(text, _) => writeln!(out, "{text}")?,
             Output::Listing { records, notes, .. } => {
@@ -334,7 +340,9 @@ fn each<T, R>(
     for item in &items {
         match act(item) {
             Ok(result) => done.push(result),
-            Err(error) => return Err(Failure { error, completed: (!done.is_empty()).then(|| report(&done)) }),
+            Err(error) => {
+                return Err(Failure { error, completed: (!done.is_empty()).then(|| Box::new(report(&done))) });
+            }
         }
     }
     let (text, value) = report(&done);
