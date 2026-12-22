@@ -9,7 +9,7 @@ use crate::{
     fsx::{self, FORMAT, Staged},
     layout::{Alert, Entry, Layout, TrashRecord},
     names::StorePath,
-    scan::EXTERNAL,
+    scan::{EXTERNAL, Warning},
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -164,28 +164,29 @@ fn discard(dir: &Path) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
-/// 收拾被杀进程留下的替换。调用方持有锁。
-pub(crate) fn recover(layout: &Layout) -> Result<()> {
+/// 收拾被杀进程留下的替换，返回收不了的。调用方持有锁。
+pub(crate) fn recover(layout: &Layout) -> Result<Vec<Warning>> {
     let root = layout.swap();
+    let mut stuck = Vec::new();
     for found in fs::read_dir(&root).at("读取目录", &root)? {
         let dir = found.at("读取目录", &root)?.path();
         // 只处理自己建的真实目录。符号链接会把下面的移动和删除带到存放路径外面。
         let ours = dir.file_name().and_then(|n| n.to_str()).is_some_and(fsx::valid_id) && fsx::is_real_dir(&dir);
         if !ours {
             let message = format!("{} 不是 Satchel 建的目录，没有处理；请用户看过后移走", dir.display());
-            layout.add_alerts(&[Alert::new("", message)])?;
+            stuck.push(Warning { path: String::new(), message, urgent: true });
             continue;
         }
         if let Err(reason) = finish(layout, &dir) {
-            // 不能删，也不能因此挡住所有命令；每次都提示，直到有人处理。
+            // 不能删，也不能因此挡住所有命令。
             // 原因里可能带有文件位置，看得出属于哪个文件时按它过滤。
             let record = fsx::read_json::<SwapRecord>(&dir.join("record.json")).ok().flatten();
             let path = record.map(|r| r.path).filter(|p| StorePath::parse(p).is_some()).unwrap_or_default();
             let message = format!("有一次写入中断后无法收尾，内容还在 {}：{reason}", dir.display());
-            layout.add_alerts(&[Alert::new(path, message)])?;
+            stuck.push(Warning { path, message, urgent: true });
         }
     }
-    Ok(())
+    Ok(stuck)
 }
 
 fn finish(layout: &Layout, dir: &Path) -> Result<()> {

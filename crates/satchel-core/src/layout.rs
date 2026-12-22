@@ -6,6 +6,7 @@
 //!   .lock  .tmp/               进程锁；写到一半的文件
 //!   .swap/                     正在替换的文件，中断后据此收尾
 //!   .alerts.json               用户还没在界面上看过的事件；它不能用时另记在 .alerts-*.json
+//!   .told.json                 命令行已经说过、现在仍没解决的情况，解决后去掉
 //!   .versions/objects/ab/<哈希>  每份内容存一次：既是当前内容的基线，也是旧版本
 //!   .versions/files/<编号>.json 每个文件的版本记录
 //!   .trash/<编号>/entry.json, file/<文件名>
@@ -18,12 +19,13 @@ use crate::{
     fsx::{self, FORMAT, Staged},
     git,
     names::{ProjectName, StorePath, is_log, printable},
+    scan::Warning,
 };
 use jiff::Timestamp;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, Permissions, TryLockError},
     io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -34,7 +36,7 @@ use std::{
 /// 平时只用第一个。它读不了或由更新版本写入时不动它，改记到第二个里；
 /// 都不能用时再另建 `.alerts-<编号>.json`。
 const ALERT_FILES: [&str; 2] = [".alerts.json", ".alerts-more.json"];
-/// 命令行说过、用户还没在界面上看过的，最多留这么多条。
+/// 命令行说过、用户还没在界面上看过的，全部提示文件加起来最多留这么多条。
 const TOLD_ALERTS: usize = 200;
 
 /// 超过这个大小的文件不留版本。
@@ -106,6 +108,9 @@ pub(crate) struct Alert {
     /// 命令行已经说过。agent 知道了不等于用户知道了，所以还要留到用户在界面上看过。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// 什么时候说的，太多时先去掉最早的。旧文件里没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<Timestamp>,
 }
 
 impl PartialEq for Alert {
@@ -116,7 +121,7 @@ impl PartialEq for Alert {
 
 impl Alert {
     pub fn new(path: impl Into<String>, message: impl Into<String>) -> Alert {
-        Alert { path: path.into(), message: message.into(), told: false }
+        Alert { path: path.into(), message: message.into(), told: false, told_at: None }
     }
 }
 
@@ -124,6 +129,13 @@ impl Alert {
 struct AlertFile {
     format: u32,
     alerts: Vec<Alert>,
+}
+
+/// 说过的、仍没解决的情况：位置和内容。
+#[derive(Default, Serialize, Deserialize)]
+struct ToldFile {
+    format: u32,
+    told: BTreeSet<(String, String)>,
 }
 
 /// 读不出来的回收站条目。
@@ -246,6 +258,20 @@ impl Layout {
         found
     }
 
+    /// 坏了的提示文件另存起来，返回仍然不能用的。提示文件的问题不能挡住命令。
+    pub fn check_alert_files(&self) -> Vec<Warning> {
+        let check = |name: &String| {
+            let problem = match fsx::read_json::<AlertFile>(&self.root.join(name)) {
+                Ok(_) => return None,
+                Err(Error::Corrupt(_)) => self.update_alerts(name, |_| {}).err()?,
+                Err(e) => e,
+            };
+            let message = format!("有提示没能取出，文件保留未动：{problem}");
+            Some(Warning { path: String::new(), message, urgent: true })
+        };
+        self.alert_files().iter().filter_map(check).collect()
+    }
+
     /// 要在造成事件的改动落盘之前调用，这样中途被杀也不会漏掉；重复的只记一次。
     pub fn add_alerts(&self, new: &[Alert]) -> Result<()> {
         let files = self.alert_files();
@@ -282,11 +308,9 @@ impl Layout {
     pub fn peek_alerts(&self) -> Vec<Alert> {
         let mut out: Vec<Alert> = Vec::new();
         for name in self.alert_files() {
-            let found = match fsx::read_json::<AlertFile>(&self.root.join(&name)) {
-                Ok(file) => file.unwrap_or_default().alerts,
-                Err(e) => vec![Alert::new("", format!("有提示没能读出，文件保留未动：{e}"))],
-            };
-            for alert in found {
+            // 读不了的由 check_alert_files 说明。
+            let read = fsx::read_json::<AlertFile>(&self.root.join(&name));
+            for alert in read.ok().flatten().unwrap_or_default().alerts {
                 if !out.contains(&alert) {
                     out.push(alert);
                 }
@@ -295,36 +319,102 @@ impl Layout {
         out
     }
 
-    /// 给出 `wanted` 选中、还没说过的，并记下已经说过。读不了的文件保留原样，换成一条说明。调用方要持有锁。
+    /// 给出 `wanted` 选中、还没说过的，并记下已经说过。调用方要持有锁。
     pub fn tell_alerts(&self, wanted: impl Fn(&Alert) -> bool) -> Vec<Alert> {
         let mut out: Vec<Alert> = Vec::new();
+        let now = Timestamp::now();
+        let mut told: Vec<(Option<Timestamp>, String)> = Vec::new();
         for name in self.alert_files() {
+            // 读不了的由 check_alert_files 说明。
+            let Ok(Some(file)) = fsx::read_json::<AlertFile>(&self.root.join(&name)) else { continue };
             let new = |a: &Alert| !a.told && wanted(a);
-            let read = fsx::read_json::<AlertFile>(&self.root.join(&name));
-            if read.is_ok_and(|file| !file.unwrap_or_default().alerts.iter().any(new)) {
-                continue;
-            }
-            let mut found = Vec::new();
-            let tell = |alerts: &mut Vec<Alert>| {
-                for alert in alerts.iter_mut().filter(|a| new(a)) {
-                    alert.told = true;
-                    found.push(alert.clone());
-                }
-                // 从不打开界面的话没人来清，只留最近的。
-                let spare = alerts.iter().filter(|a| a.told).count().saturating_sub(TOLD_ALERTS);
-                alerts.extract_if(.., |a| a.told).take(spare).for_each(drop);
-            };
-            if let Err(e) = self.update_alerts(&name, tell) {
-                found.push(Alert::new("", format!("有提示没能取出，文件保留未动：{e}")));
-            }
             // 一份文件坏过又恢复时，同一条可能两份里都有。
-            for alert in found {
-                if !out.contains(&alert) {
-                    out.push(alert);
+            for alert in file.alerts.iter().filter(|a| new(a)) {
+                if !out.contains(alert) {
+                    out.push(alert.clone());
                 }
+            }
+            let when =
+                file.alerts.iter().filter(|a| a.told || new(a)).map(|a| if a.told { a.told_at } else { Some(now) });
+            told.extend(when.map(|at| (at, name.clone())));
+            if file.alerts.iter().any(new) {
+                // 记不下来的话，下次会再说一遍，好过没说。
+                let _ = self.update_alerts(&name, |alerts| {
+                    for alert in alerts.iter_mut().filter(|a| new(a)) {
+                        (alert.told, alert.told_at) = (true, Some(now));
+                    }
+                });
             }
         }
+        // 从不打开界面的话没人来清，只留最近说的；没说过的一条也不能少。
+        let excess = told.len().saturating_sub(TOLD_ALERTS);
+        told.sort_by_key(|(at, _)| *at);
+        told.truncate(excess);
+        let mut spare: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, name) in told {
+            *spare.entry(name).or_default() += 1;
+        }
+        for (name, count) in spare {
+            // 每份文件里去掉的正是它最早的几条。
+            let _ = self.update_alerts(&name, |alerts| {
+                let mut oldest: Vec<usize> = (0..alerts.len()).filter(|&i| alerts[i].told).collect();
+                oldest.sort_by_key(|&i| alerts[i].told_at);
+                oldest.truncate(count);
+                let mut i = 0;
+                alerts.retain(|_| {
+                    i += 1;
+                    !oldest.contains(&(i - 1))
+                });
+            });
+        }
         out
+    }
+
+    // ---- 仍没解决的情况 ----
+
+    fn told_path(&self) -> PathBuf {
+        self.root.join(".told.json")
+    }
+
+    /// 说过的里面还没解决的。`standing` 是这次扫描发现的全部；不在其中的已经解决，再发生要重新说。
+    /// 这份文件读不了、写不进时只是会重复提示，不值得报错。
+    pub fn still_told(&self, standing: &[Warning]) -> BTreeSet<(String, String)> {
+        let told = self.told();
+        let mut left = told.clone();
+        left.retain(|(path, message)| standing.iter().any(|w| (&w.path, &w.message) == (path, message)));
+        if left.len() < told.len() {
+            self.write_told(&left);
+        }
+        left
+    }
+
+    fn told(&self) -> BTreeSet<(String, String)> {
+        fsx::read_json::<ToldFile>(&self.told_path()).ok().flatten().unwrap_or_default().told
+    }
+
+    /// 记下已经说过这些，返回其中之前没说过的。调用方要持有锁。
+    pub fn tell(&self, warnings: Vec<Warning>) -> Vec<Warning> {
+        let mut told = self.told();
+        let count = told.len();
+        let fresh: Vec<Warning> =
+            warnings.into_iter().filter(|w| told.insert((w.path.clone(), w.message.clone()))).collect();
+        if told.len() > count {
+            self.write_told(&told);
+        }
+        fresh
+    }
+
+    fn write_told(&self, told: &BTreeSet<(String, String)>) {
+        let path = self.told_path();
+        // 更新版本写的不能动。
+        if matches!(fsx::read_json::<ToldFile>(&path), Err(e) if !matches!(e, Error::Corrupt(_))) {
+            return;
+        }
+        let _ = if told.is_empty() {
+            fs::remove_file(&path).at("清除", &path)
+        } else {
+            fsx::write_json(&self.tmp(), &path, &ToldFile { format: FORMAT, told: told.clone() })
+        };
     }
 
     /// 用户看过了，从磁盘上去掉。调用方要持有锁。
@@ -425,15 +515,17 @@ impl Layout {
     /// 任务的 `.meta.json` 读不出来，又不能另存后重建：由更新版本写入、没有权限、不是普通文件，
     /// 或者损坏了而目录不可写。这时整个任务都不能动，返回原因。
     pub fn sealed_by(&self, task_key: &str, error: &Error) -> Option<String> {
-        let writable = || {
-            use rustix::fs::Access;
-            rustix::fs::access(self.root.join(task_key), Access::WRITE_OK | Access::EXEC_OK).is_ok()
-        };
         match error {
-            Error::Corrupt(_) if writable() => None,
+            Error::Corrupt(_) if self.writable(task_key) => None,
             Error::Corrupt(message) => Some(format!("{message}，任务目录又不可写，没法另存后重建")),
             other => Some(other.to_string()),
         }
+    }
+
+    /// 能不能更新这个任务的 `.meta.json`。
+    pub fn writable(&self, task_key: &str) -> bool {
+        use rustix::fs::Access;
+        rustix::fs::access(self.root.join(task_key), Access::WRITE_OK | Access::EXEC_OK).is_ok()
     }
 
     pub fn sealed(&self, task_key: &str) -> Option<String> {

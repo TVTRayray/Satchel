@@ -577,9 +577,8 @@ fn warning_text(w: &Warning) -> String {
     printable(&format!("提示：{path}{}", w.message))
 }
 
-/// 紧急的已经写到标准错误，这里不重复。
 fn warnings_text(warnings: &[Warning]) -> String {
-    warnings.iter().filter(|w| !w.urgent).map(|w| format!("\n{}", warning_text(w))).collect()
+    warnings.iter().map(|w| format!("\n{}", warning_text(w))).collect()
 }
 
 fn warnings_json(warnings: &[Warning]) -> Value {

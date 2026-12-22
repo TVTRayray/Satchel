@@ -1133,7 +1133,7 @@ fn reserved_names_and_leading_hyphens() {
     }
     // 帮助里写的两种写法确实可用。
     let help = env.ok("code", &["--help"]);
-    assert!(help.contains("--name=-x.md") && help.contains("处理好之前每次都会提示"));
+    assert!(help.contains("--name=-x.md") && help.contains("同一条只提示一次"));
     assert!(env.pipe("code", &["add", "-", "--name=-x.md"], b"x").status.success());
     assert_eq!(env.ok("code", &["read", "--", "-x.md"]), "x");
 }

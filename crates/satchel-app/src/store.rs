@@ -247,4 +247,67 @@ mod tests {
         fs::write(dir("config/config.toml"), "").unwrap();
         assert!(noticed(), "改配置");
     }
+
+    /// 提示文件变化会引出扫描，扫描又可能写提示文件。命令行和界面都开着、问题一直没解决时，也必须停得下来。
+    #[test]
+    fn lasting_problems_do_not_keep_the_scans_going() {
+        let tmp = TempDir::new().unwrap();
+        let dir = |name: &str| tmp.path().canonicalize().unwrap().join(name);
+        for name in ["store", "index", "config", "code"] {
+            fs::create_dir(dir(name)).unwrap();
+        }
+        let config = Config {
+            path: dir("config/config.toml"),
+            root: dir("store"),
+            permissions: Permissions::default(),
+            open_with: BTreeMap::new(),
+        };
+        let index = dir("index");
+        let repo = dir("code");
+        let open = move |caller, cwd: Option<&Path>| Satchel::with_config(caller, config.clone(), &index, cwd);
+        let agent = || open(Caller::agent("Claude").unwrap(), Some(&repo)).unwrap();
+        let project =
+            Registration { client: Some("甲方".into()), name: Some("报表".into()), repos: vec![repo.clone()] };
+        agent().register(&project).unwrap();
+        for task in ["日报", "周报"] {
+            let new = NewFile { task: Some(task.into()), name: Some("a.log".into()), ..NewFile::default() };
+            agent().add(Input::Reader(&mut &b"one"[..]), &new).unwrap();
+        }
+        // 四种一直不解决的情况：收不了尾的写入、更新版本写的记录、不能用的提示文件、改不了记录的任务里少了文件。
+        let stuck = dir("store/.swap/eeeeeeeeeeee");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("held"), "还在").unwrap();
+        fs::write(dir("store/甲方/报表/日报/.meta.json"), r#"{ "format": 2 }"#).unwrap();
+        fs::create_dir(dir("store/.alerts.json")).unwrap();
+        let locked = dir("store/甲方/报表/周报");
+        fs::remove_file(locked.join("日志临时/a.log")).unwrap();
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+
+        let (tx, rx) = async_channel::bounded(1);
+        let user = open.clone();
+        let store = Store::new(move || user(Caller::human(), None), tx);
+        // 像界面那样，有信号就再扫描；返回安静下来之前扫描了几次。
+        let settle = || {
+            let mut scans = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(150));
+                if rx.try_recv().is_err() || scans == 10 {
+                    return scans;
+                }
+                store.load().unwrap();
+                scans += 1;
+            }
+        };
+        store.load().unwrap();
+        let mut scans = vec![settle()];
+        for _ in 0..4 {
+            let agent = agent();
+            agent.list(&Filter::default()).unwrap();
+            agent.take_alerts().unwrap();
+            scans.push(settle());
+        }
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // 开头可能要写一两次记录；之后只是查看的命令不会惊动界面。
+        assert!(scans[0] <= 2 && scans[1] <= 2 && scans[2..] == [0, 0, 0], "{scans:?}");
+    }
 }

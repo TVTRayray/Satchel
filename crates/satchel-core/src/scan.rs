@@ -102,7 +102,8 @@ struct Walk<'a> {
     dirty: BTreeSet<String>,
     /// 读不出来的 `.meta.json`：任务和原因。
     damaged: Vec<(String, String)>,
-    alerts: Vec<Alert>,
+    /// 改写记录之后就不会再发现的事：所在的任务和提示。
+    alerts: Vec<(String, Alert)>,
     snap: Snapshot,
 }
 
@@ -203,7 +204,8 @@ impl Walk<'_> {
         for (rest, mut entry) in meta.into_iter().flat_map(|m| m.files) {
             let path = format!("{task_key}/{rest}");
             if StorePath::parse(&path).is_none() {
-                self.alerts.push(Alert::new(task_key, format!("记录里有不合格的位置 {rest:?}，已忽略")));
+                let alert = Alert::new(task_key, format!("记录里有不合格的位置 {rest:?}，已忽略"));
+                self.alerts.push((task_key.to_owned(), alert));
                 self.dirty.insert(task_key.to_owned());
                 continue;
             }
@@ -213,7 +215,8 @@ impl Walk<'_> {
                     Some(row) => entry.id = row.entry.id.clone(),
                     None => {
                         entry.id = fsx::new_id();
-                        self.alerts.push(Alert::new(&path, "记录里的编号不正确，已换新编号，之前的旧版本对不上了"));
+                        let alert = Alert::new(&path, "记录里的编号不正确，已换新编号，之前的旧版本对不上了");
+                        self.alerts.push((task_key.to_owned(), alert));
                     }
                 }
                 self.dirty.insert(task_key.to_owned());
@@ -276,7 +279,7 @@ pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
         snap: Snapshot::default(),
     };
     walk.dir("", 0)?;
-    let Walk { files, metas, blocked, mut dirty, damaged, mut alerts, mut snap, .. } = walk;
+    let Walk { files, metas, blocked, mut dirty, damaged, alerts: mut found, mut snap, .. } = walk;
     set_damaged_aside(layout, damaged, &files, &rows)?;
     // 不能动的目录里的文件状态不明，索引里的记录原样留着。
     for (path, row) in &rows {
@@ -378,6 +381,7 @@ pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
         snap.nodes.insert(key, Node { path, entry, stat: now.stat, settled: now.settled });
     }
 
+    let mut alerts = Vec::new();
     for (key, entry) in missing {
         let path = StorePath::parse(&key).expect("读入时检查过");
         dirty.insert(path.task_key());
@@ -395,15 +399,24 @@ pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
                 external: true,
                 restoring_to: None,
             };
-            alerts.push(Alert::new(
-                key,
-                match layout.trash_object(&record, path.name()) {
-                    Ok(()) => "已被外部删除，内容放进了回收站".to_owned(),
-                    Err(e) => format!("已被外部删除，且无法补存到回收站：{e}"),
-                },
-            ));
+            match layout.trash_object(&record, path.name()) {
+                Ok(()) => alerts.push(Alert::new(key, "已被外部删除，内容放进了回收站")),
+                Err(e) => {
+                    let message = format!("已被外部删除，且无法补存到回收站：{e}");
+                    found.push((path.task_key(), Alert::new(key, message)));
+                }
+            }
         } else {
-            alerts.push(Alert::new(key, "已被外部删除，没有留底（日志、大文件或基线缺失），无法恢复"));
+            let message = "已被外部删除，没有留底（日志、大文件或基线缺失），无法恢复";
+            found.push((path.task_key(), Alert::new(key, message)));
+        }
+    }
+    for (task_key, alert) in found {
+        // 记录改不了的任务，每次扫描都会重新发现同一件事，不能每次都当成新的。
+        if snap.tasks.contains(&task_key) && !layout.writable(&task_key) {
+            snap.warn_unreadable(alert.path, alert.message);
+        } else {
+            alerts.push(alert);
         }
     }
     layout.add_alerts(&alerts)?;

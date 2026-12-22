@@ -825,11 +825,12 @@ fn links_in_the_swap_directory_are_not_followed() {
     fs::write(swap.join("别人的/held"), "别人的").unwrap();
     fs::write(swap.join("bbbbbbbbbbbb"), "文件").unwrap();
     let before = (tree(&outside), tree(&swap));
-    for _ in 0..2 {
+    for told in [3, 0] {
         let s = f.agent();
         s.list(&Filter::default()).unwrap();
         let alerts = f.alerts(&s);
-        assert_eq!(alerts.iter().filter(|a| a.contains("没有处理")).count(), 3, "{alerts:?}");
+        assert_eq!(alerts.iter().filter(|a| a.contains("没有处理")).count(), told, "{alerts:?}");
+        assert_eq!(s.status().unwrap().warnings.len(), 3);
         assert!(s.trash(&Scope::Current).unwrap().entries.is_empty());
         assert_eq!((tree(&outside), tree(&swap)), before);
     }
@@ -1310,7 +1311,7 @@ fn unusable_alert_file_neither_blocks_nor_loses_alerts() {
         fs::remove_file(f.disk("工作文档/a.md")).unwrap();
         fs::remove_file(f.disk("日志临时/run.log")).unwrap();
 
-        // 别的项目先扫描到：命令照常成功，看不到的提示仍替有权看的人留着。
+        // 别的项目先扫描到：命令照常成功，看不到的提示仍替有权看的人留着。提示文件本身的问题与项目无关，说一次就够。
         let theirs = other();
         theirs.list(&Filter::default()).unwrap();
         let seen = f.alerts(&theirs);
@@ -1318,13 +1319,16 @@ fn unusable_alert_file_neither_blocks_nor_loses_alerts() {
         let ours = f.agent();
         assert!(ours.list(&Filter::default()).unwrap().is_empty());
         let seen = f.alerts(&ours);
-        assert_eq!(seen.len(), 3, "{case}: {seen:?}");
-        for part in ["没能取出", "a.md 已被外部删除", "run.log 已被外部删除"] {
+        assert_eq!(seen.len(), 2, "{case}: {seen:?}");
+        for part in ["a.md 已被外部删除", "run.log 已被外部删除"] {
             assert!(seen.iter().any(|a| a.contains(part)), "{case}: {seen:?}");
         }
-        // 事件只说一次；文件没人处理就继续提醒。
         ours.list(&Filter::default()).unwrap();
-        assert_eq!(f.alerts(&ours).len(), 1, "{case}");
+        assert!(f.alerts(&ours).is_empty(), "{case}");
+        // 文件没人处理就一直能查到，界面也一直列着。
+        for warnings in [ours.status().unwrap().warnings, f.human().overview().unwrap().warnings] {
+            assert!(warnings.iter().any(|w| w.message.contains("没能取出")), "{case}: {warnings:?}");
+        }
 
         let after = (fs::symlink_metadata(&file).unwrap().ino(), fs::symlink_metadata(&file).unwrap().mode());
         assert_eq!(after, before, "{case}：原文件要保留不动");
@@ -1334,36 +1338,145 @@ fn unusable_alert_file_neither_blocks_nor_loses_alerts() {
     }
 }
 
-/// 每次扫描都会重新产生同一条提示：一次无法收尾的替换。
-fn unfinished_swap(f: &Fixture) {
+/// 一次无法收尾的替换。
+fn unfinished_swap(f: &Fixture) -> PathBuf {
     let dir = f.dir("store/.swap/eeeeeeeeeeee");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("record.json"), "{bad").unwrap();
     fs::write(dir.join("held"), "还在").unwrap();
+    dir
+}
+
+/// 没解决的情况说过一次就不再重复，解决之后又发生的要重新说。
+#[test]
+fn a_lasting_problem_is_told_once_until_it_happens_again() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    let good = fs::read_to_string(f.disk(".meta.json")).unwrap();
+    // 每次都重新打开，与命令行一样。
+    let told = || {
+        let agent = f.agent();
+        agent.list(&Filter::default()).unwrap();
+        f.alerts(&agent)
+    };
+    type Step<'a> = Box<dyn Fn() + 'a>;
+    let cases: [(&str, Step, Step); 3] = [
+        (
+            "无法收尾",
+            Box::new(|| drop(unfinished_swap(&f))),
+            Box::new(|| {
+                fs::remove_dir_all(f.dir("store/.swap/eeeeeeeeeeee")).unwrap();
+            }),
+        ),
+        ("更新版本", Box::new(|| drop(seal(&f))), Box::new(|| fs::write(f.disk(".meta.json"), &good).unwrap())),
+        (
+            "没能取出",
+            Box::new(|| fs::create_dir(f.dir("store/.alerts.json")).unwrap()),
+            Box::new(|| {
+                fs::remove_dir(f.dir("store/.alerts.json")).unwrap();
+            }),
+        ),
+    ];
+    for (part, happen, fix) in &cases {
+        for _ in 0..2 {
+            happen();
+            let first = told();
+            assert!(first.len() == 1 && first[0].contains(part), "{part}: {first:?}");
+            // 界面扫描、别的命令扫描都不会让它重新说。
+            f.human().overview().unwrap();
+            for _ in 0..3 {
+                assert_eq!(told(), Vec::<String>::new(), "{part}");
+            }
+            // 随时能查到。
+            assert!(f.agent().status().unwrap().warnings.iter().any(|w| w.message.contains(part)), "{part}");
+            fix();
+            assert_eq!(told(), Vec::<String>::new(), "{part}");
+        }
+        assert!(!f.dir("store/.told.json").exists(), "解决后不留记录");
+    }
+
+    // 同时存在一个没解决的，别的新事件照样提示，同一个文件的也一样。
+    f.add("run.log", "日志");
+    unfinished_swap(&f);
+    assert_eq!(told().len(), 1);
+    for _ in 0..2 {
+        fs::remove_file(f.disk("日志临时/run.log")).unwrap();
+        let news = told();
+        assert!(news.len() == 1 && news[0].contains("run.log"), "{news:?}");
+        f.add("run.log", "日志");
+    }
+
+    // 看状态时列出来过的，也算说过。
+    fs::remove_dir_all(f.dir("store/.swap/eeeeeeeeeeee")).unwrap();
+    told();
+    unfinished_swap(&f);
+    let agent = f.agent();
+    assert_eq!(agent.status().unwrap().warnings.len(), 1);
+    assert!(f.alerts(&agent).is_empty() && told().is_empty());
+
+    // 记不下来时宁可重复，也不能不说或报错。
+    fs::remove_file(f.dir("store/.told.json")).unwrap();
+    fs::create_dir(f.dir("store/.told.json")).unwrap();
+    assert_eq!((told().len(), told().len()), (1, 1));
+}
+
+/// 看不到的人运行命令不会把提示用掉。
+#[test]
+fn a_lasting_problem_waits_for_someone_who_may_see_it() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    seal(&f);
+    let theirs = f.open(Caller::agent("Pi").unwrap(), Some(&f.dir("other"))).unwrap();
+    theirs.list(&Filter::default()).unwrap();
+    assert!(f.alerts(&theirs).is_empty());
+    assert!(theirs.status().unwrap().warnings.is_empty());
+    let ours = f.agent();
+    ours.list(&Filter::default()).unwrap();
+    assert_eq!(f.alerts(&ours).len(), 1);
+}
+
+/// 记录改不了的任务里，文件被删也只说一次。
+#[test]
+fn an_unwritable_task_does_not_repeat_itself() {
+    let f = Fixture::new();
+    f.add("run.log", "日志");
+    fs::set_permissions(f.disk(""), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::remove_file(f.disk("日志临时/run.log")).unwrap();
+    let count = || {
+        let agent = f.agent();
+        agent.list(&Filter::default()).unwrap();
+        f.alerts(&agent).iter().filter(|a| a.contains("run.log")).count()
+    };
+    let counts = [count(), count(), count()];
+    fs::set_permissions(f.disk(""), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(counts, [1, 0, 0]);
 }
 
 #[test]
 fn an_alert_recorded_in_both_files_is_shown_once() {
     let first = |f: &Fixture| f.dir("store/.alerts.json");
-    let count = |f: &Fixture| f.alerts(&f.human()).iter().filter(|a| a.contains("无法收尾")).count();
+    let count = |f: &Fixture| f.alerts(&f.human()).iter().filter(|a| a.contains("run.log")).count();
+    let lose = |f: &Fixture| {
+        f.add("run.log", "日志");
+        fs::remove_file(f.disk("日志临时/run.log")).unwrap();
+        f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    };
 
     // 第一份先坏后好：提示先记进第二份，恢复后又产生一次。
     let f = Fixture::new();
-    unfinished_swap(&f);
     fs::create_dir(first(&f)).unwrap();
-    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    lose(&f);
     fs::remove_dir(first(&f)).unwrap();
-    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    lose(&f);
     assert_eq!(count(&f), 1);
 
     // 第一份先好后坏再好：看不到第一份里有没有，只能取的时候去重。
     let f = Fixture::new();
-    unfinished_swap(&f);
-    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    lose(&f);
     let kept = f.dir("kept.json");
     fs::rename(first(&f), &kept).unwrap();
     fs::create_dir(first(&f)).unwrap();
-    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    lose(&f);
     fs::remove_dir(first(&f)).unwrap();
     fs::rename(&kept, first(&f)).unwrap();
     assert_eq!(count(&f), 1);
@@ -1381,14 +1494,15 @@ fn alerts_survive_when_every_known_file_is_unusable() {
 
     // 别的项目先发现，它看不到这条提示，但也不能弄丢或因此失败。
     theirs.list(&Filter::default()).unwrap();
-    assert!(!f.alerts(&theirs).iter().any(|a| a.contains("a.md")));
+    let seen = f.alerts(&theirs);
+    assert!(!seen.iter().any(|a| a.contains("a.md")));
+    assert_eq!(seen.iter().filter(|a| a.contains("没能取出")).count(), 2, "{seen:?}");
     let ours = f.agent();
     ours.list(&Filter::default()).unwrap();
     let seen = f.alerts(&ours);
     assert_eq!(seen.iter().filter(|a| a.contains("a.md") && a.contains("已被外部删除")).count(), 1, "{seen:?}");
-    assert_eq!(seen.iter().filter(|a| a.contains("没能取出")).count(), 2, "{seen:?}");
     // 说过的不再出现，坏的两份保持原样；用户看过之后，另建的提示文件也清掉。
-    assert_eq!(f.alerts(&ours).len(), 2);
+    assert!(f.alerts(&ours).is_empty());
     let human = f.human();
     human.dismiss_alerts(&human.overview().unwrap().alerts).unwrap();
     assert!(f.dir("store/.alerts.json").is_dir());
@@ -1837,6 +1951,38 @@ fn alerts_told_to_an_agent_still_reach_the_user() {
     assert_eq!(f.alerts(&human).len(), 250);
     let left = human.overview().unwrap().alerts;
     assert_eq!((left.len(), left[0].message.as_str()), (200, "50"));
+}
+
+/// 上限按全部提示文件合计，先去掉最早说的；没说过的一条也不能少。
+#[test]
+fn the_limit_on_told_alerts_covers_every_file() {
+    let f = Fixture::new();
+    let layout = crate::layout::Layout::open(&f.dir("store")).unwrap();
+    let human = f.human();
+    let add = |path: &str, from: usize, count: usize| {
+        let new: Vec<_> = (from..from + count).map(|i| crate::layout::Alert::new(path, i.to_string())).collect();
+        layout.add_alerts(&new).unwrap();
+    };
+    let messages = || -> Vec<usize> {
+        let mut all: Vec<usize> = human.overview().unwrap().alerts.iter().map(|w| w.message.parse().unwrap()).collect();
+        all.sort();
+        all
+    };
+    // 第一份不能用的时候记在第二份里，恢复后又记在第一份里。
+    let first = f.dir("store/.alerts.json");
+    fs::create_dir(&first).unwrap();
+    add("", 0, 150);
+    assert_eq!(human.take_alerts().unwrap().len(), 150);
+    fs::remove_dir(&first).unwrap();
+    add("", 1000, 150);
+    // 看不到乙方的 agent 说的，不算乙方那几条说过。
+    add("乙方/接口/联调/a.md", 5000, 230);
+    assert_eq!(f.agent().take_alerts().unwrap().len(), 150);
+    assert!(first.exists() && f.dir("store/.alerts-more.json").exists());
+    let expected: Vec<usize> = (100..150).chain(1000..1150).chain(5000..5230).collect();
+    assert_eq!(messages(), expected);
+    assert_eq!(human.take_alerts().unwrap().len(), 230);
+    assert_eq!(messages(), (5030..5230).collect::<Vec<_>>());
 }
 
 #[test]

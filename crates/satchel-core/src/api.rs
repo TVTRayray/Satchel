@@ -335,7 +335,7 @@ pub struct Satchel {
     index_file: PathBuf,
     current: Option<Project>,
     registry: Registry,
-    /// 最近一次扫描发现的紧急情况，等 [`Satchel::take_alerts`] 取走。
+    /// 最近一次扫描发现的、还没说过的紧急情况，等 [`Satchel::take_alerts`] 取走。
     urgent: Mutex<Vec<Warning>>,
 }
 
@@ -496,31 +496,39 @@ impl Satchel {
 
     fn begin_locked(&self, lock: File) -> Result<Session> {
         fsx::clean_tmp(&self.layout.tmp());
-        swap::recover(&self.layout)?;
+        let mut standing = swap::recover(&self.layout)?;
+        standing.extend(self.layout.check_alert_files());
         let attempt = || {
             let index = Index::open(&self.index_file)?;
             let snap = scan::reconcile(&self.layout, &index)?;
             Ok::<_, Error>((index, snap))
         };
-        let (index, snap) = match attempt() {
+        let (index, mut snap) = match attempt() {
             Err(e) if e.is_broken_index() => {
                 Index::delete(&self.index_file)?;
                 attempt()?
             }
             other => other?,
         };
-        *self.urgent.lock().unwrap_or_else(|e| e.into_inner()) =
-            snap.warnings.iter().filter(|w| w.urgent).cloned().collect();
+        snap.warnings.extend(standing);
+        let told = self.layout.still_told(&snap.warnings);
+        let news = |w: &&Warning| w.urgent && !told.contains(&(w.path.clone(), w.message.clone()));
+        *self.urgent.lock().unwrap_or_else(|e| e.into_inner()) = snap.warnings.iter().filter(news).cloned().collect();
         Ok(Session { index, snap, _lock: lock })
     }
 
     /// 取走需要当场告诉调用者的事：外部删除、记录损坏、读不了的文件等。每次操作之后都应调用。
     ///
-    /// 只返回有权看到的；其余留着，等有权看到的调用者来取。取过的不再返回，但要等用户在界面上看过
-    /// （[`Satchel::dismiss_alerts`]）才从磁盘上去掉，免得只有 agent 知道。
+    /// 只返回有权看到的；其余留着，等有权看到的调用者来取。取过的不再返回：已经发生的事要等用户在界面上看过
+    /// （[`Satchel::dismiss_alerts`]）才从磁盘上去掉，免得只有 agent 知道；仍没解决的情况在 [`Satchel::status`]
+    /// 里一直列着，解决后又发生时会重新返回。
     pub fn take_alerts(&self) -> Result<Vec<Warning>> {
         let mut out = std::mem::take(&mut *self.urgent.lock().unwrap_or_else(|e| e.into_inner()));
         out.retain(|w| self.can_view_path(&w.path));
+        if !out.is_empty() {
+            let _lock = self.layout.lock()?;
+            out = self.layout.tell(out);
+        }
         if self.check_switch(Action::View).is_ok() && self.layout.has_alerts() {
             let _lock = self.layout.lock()?;
             let taken = self.layout.tell_alerts(|a| self.can_view_path(&a.path));
@@ -540,8 +548,13 @@ impl Satchel {
         self.layout.drop_alerts(wanted)
     }
 
-    fn visible_warnings(&self, warnings: Vec<Warning>) -> Vec<Warning> {
-        warnings.into_iter().filter(|w| self.can_view_path(&w.path)).collect()
+    /// 结果里列出全部看得到的情况，也就算说过了。
+    fn visible_warnings(&self, session: Session) -> Vec<Warning> {
+        let visible: Vec<Warning> =
+            session.snap.warnings.iter().filter(|w| self.can_view_path(&w.path)).cloned().collect();
+        self.layout.tell(visible.iter().filter(|w| w.urgent).cloned().collect());
+        self.urgent.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        visible
     }
 
     /// 读不出来的登记：看得到的，和看不到的有几个。关掉“查看”时连个数也不给。
@@ -768,7 +781,7 @@ impl Satchel {
                 session.snap.tasks.iter().filter_map(|t| t.strip_prefix(&prefix)).map(str::to_owned).collect();
         }
         status.unreadable_trash = self.visible_broken(self.layout.trash()?.1, None);
-        status.warnings = self.visible_warnings(session.snap.warnings);
+        status.warnings = self.visible_warnings(session);
         Ok(status)
     }
 
@@ -1325,7 +1338,7 @@ impl Satchel {
         Ok(Reindexed {
             files: session.snap.nodes.values().filter(|n| self.can_view(&n.path.project)).count(),
             unreadable_trash: self.visible_broken(self.layout.trash()?.1, None),
-            warnings: self.visible_warnings(session.snap.warnings),
+            warnings: self.visible_warnings(session),
         })
     }
 }
