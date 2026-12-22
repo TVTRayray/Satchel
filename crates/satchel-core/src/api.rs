@@ -178,6 +178,23 @@ pub struct FileInfo {
     pub keeps_versions: bool,
 }
 
+impl FileInfo {
+    /// 文件内容里用相对路径引用的另一个文件，返回解析掉 `..` 和符号链接之后的真实位置。
+    ///
+    /// `root` 是 [`Satchel::root`]。只认同一个项目目录里的普通文件：别的项目、存放路径之外，
+    /// 以及 `.versions` 这类点开头的内部位置都不给。
+    pub fn linked(&self, root: &Path, link: &str) -> Option<PathBuf> {
+        if Path::new(link).is_absolute() {
+            return None;
+        }
+        let project = root.join(&self.client).join(&self.project);
+        let real = self.path.parent()?.join(link).canonicalize().ok()?;
+        let inside = real.strip_prefix(&project).ok()?;
+        let hidden = inside.iter().any(|part| part.as_encoded_bytes().starts_with(b"."));
+        (!hidden && real.is_file()).then_some(real)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Added {
     #[serde(flatten)]

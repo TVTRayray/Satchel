@@ -2025,3 +2025,67 @@ fn filter_narrows_an_existing_list() {
     assert!(Filter { since: Some(file.changed_at), ..all.clone() }.accepts(&file));
     assert!(!Filter { until: Some(file.changed_at), ..all }.accepts(&file));
 }
+
+#[test]
+fn linked_files_stay_inside_the_project() {
+    let f = Fixture::new();
+    let file = f.add("a.md", "一");
+    let root = f.human().root().to_owned();
+    let put = |rel: &str| {
+        let path = f.dir("store").join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "图").unwrap();
+        path
+    };
+    let near = put("甲方/报表/日报/工作文档/图.png");
+    let beside = put("甲方/报表/日报/输入资料/图.png");
+    let other_task = put("甲方/报表/周报/输入资料/图.png");
+    let other_project = put("乙方/接口/联调/图.png");
+    // 名字以本项目名开头的另一个项目。
+    put("甲方/报表二/日报/图.png");
+    put("甲方/报表/.内部/图.png");
+    put("甲方/报表/日报/.内部/图.png");
+    fs::write(f.dir("外面.png"), "图").unwrap();
+    symlink(&other_project, f.disk("工作文档/链到别的项目.png")).unwrap();
+    symlink(f.dir("外面.png"), f.disk("工作文档/链到外面.png")).unwrap();
+    symlink(f.dir("store/乙方"), f.disk("工作文档/目录链接")).unwrap();
+    symlink(f.dir("store/甲方/报表/.内部/图.png"), f.disk("工作文档/链到内部.png")).unwrap();
+    symlink(&beside, f.disk("工作文档/链到同项目.png")).unwrap();
+
+    let object = fs::read_dir(f.dir("store/.versions/objects")).unwrap().next().unwrap().unwrap().path();
+    let object = fs::read_dir(object).unwrap().next().unwrap().unwrap().path();
+    let object = format!("../../../../{}", object.strip_prefix(&root).unwrap().display());
+
+    for (link, real) in [
+        ("图.png", &near),
+        ("./图.png", &near),
+        ("../输入资料/图.png", &beside),
+        ("../../周报/输入资料/图.png", &other_task),
+        // 绕出去又回到同一个项目，最后的位置没有问题。
+        ("../../../报表/日报/输入资料/图.png", &beside),
+        ("链到同项目.png", &beside),
+    ] {
+        assert_eq!(file.linked(&root, link).as_ref(), Some(real), "{link}");
+    }
+    for link in [
+        "../../../../乙方/接口/联调/图.png",
+        "../../../报表二/日报/图.png",
+        "../../../../../外面.png",
+        "../../.内部/图.png",
+        "../.内部/图.png",
+        "../.meta.json",
+        "../../.project.json",
+        object.as_str(),
+        "链到别的项目.png",
+        "链到外面.png",
+        "目录链接/接口/联调/图.png",
+        "链到内部.png",
+        near.to_str().unwrap(),
+        "/etc/hostname",
+        "没有.png",
+        "..",
+        "",
+    ] {
+        assert_eq!(file.linked(&root, link), None, "{link}");
+    }
+}

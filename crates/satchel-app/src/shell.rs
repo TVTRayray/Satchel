@@ -231,7 +231,7 @@ impl Shell {
         self.overview = Some(overview.clone());
         self.listing.query.place.settle(&overview);
         self.rebuild(cx);
-        self.preview.update(cx, |p, cx| p.set_openers(open_with, cx));
+        self.preview.update(cx, |p, cx| p.configure(&overview.root, open_with, cx));
 
         if let Some(id) = &self.selected {
             // 按编号跟着走，改名和移动后仍是同一个文件。

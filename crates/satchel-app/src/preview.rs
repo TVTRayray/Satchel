@@ -35,6 +35,7 @@ use satchel_core::FileInfo;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
+    io::Read as _,
     ops::Range,
     path::Path,
     rc::Rc,
@@ -70,6 +71,8 @@ type Images = Arc<Mutex<HashSet<Arc<Path>>>>;
 struct MarkdownView {
     state: Entity<TextViewState>,
     text: Arc<str>,
+    /// 查找结果是按哪一份内容算的。
+    searched: Option<Arc<str>>,
     /// 内容更新后，等解析完再回到原来的位置。
     restore: Option<ListOffset>,
     /// 显示过的内嵌图片，离开时要释放。
@@ -89,6 +92,8 @@ enum Found {
 pub struct Preview {
     store: Store,
     file: Option<FileInfo>,
+    /// 存放路径，用来判断文档引用的图片在不在同一个项目里。
+    root: Arc<Path>,
     open_with: BTreeMap<String, String>,
     options: Options,
     /// 用户手动选的；没选过时按大小决定。
@@ -132,6 +137,7 @@ impl Preview {
         Preview {
             store,
             file: None,
+            root: Path::new("").into(),
             open_with: BTreeMap::new(),
             options: Options::default(),
             wrap: None,
@@ -158,9 +164,9 @@ impl Preview {
         }
     }
 
-    pub fn set_openers(&mut self, open_with: BTreeMap<String, String>, cx: &mut Context<Self>) {
-        if self.open_with != open_with {
-            self.open_with = open_with;
+    pub fn configure(&mut self, root: &Path, open_with: BTreeMap<String, String>, cx: &mut Context<Self>) {
+        if self.open_with != open_with || *self.root != *root {
+            (self.root, self.open_with) = (root.into(), open_with);
             cx.notify();
         }
     }
@@ -402,7 +408,7 @@ impl Preview {
                     }
                 };
                 let _parsed = cx.observe(&state, Self::markdown_changed);
-                View::Markdown(MarkdownView { state, text, restore, images, _parsed })
+                View::Markdown(MarkdownView { state, text, searched: None, restore, images, _parsed })
             }
             Content::Table(data) => {
                 self.encoding = data.encoding;
@@ -482,7 +488,7 @@ impl Preview {
         }
     }
 
-    fn set_encoding(&mut self, encoding: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_encoding(&mut self, encoding: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         self.options.encoding = encoding;
         self.load(true, window, cx);
     }
@@ -502,10 +508,7 @@ impl Preview {
             md.state.read(cx).list_state().scroll_to(top);
         }
         // 高亮跟着文字走，但新内容里的匹配要重新算。
-        let stale = match &self.found {
-            Found::Ranges(ranges) => ranges.iter().any(|r| r.end > md.state.read(cx).rendered_text().len()),
-            _ => true,
-        };
+        let stale = md.searched.as_ref().is_none_or(|text| !Arc::ptr_eq(text, &md.text));
         if self.finding && stale {
             self.search(false, cx);
         }
@@ -527,6 +530,15 @@ impl Preview {
     #[cfg(test)]
     pub fn editor(&self) -> Option<Entity<EditorState>> {
         if let View::Text(editor) = &self.view { Some(editor.clone()) } else { None }
+    }
+
+    /// 文档里放行的图片。
+    #[cfg(test)]
+    pub fn images(&self) -> Vec<std::path::PathBuf> {
+        let View::Markdown(md) = &self.view else { return Vec::new() };
+        let mut all: Vec<_> = md.images.lock().unwrap().iter().map(|p| p.to_path_buf()).collect();
+        all.sort();
+        all
     }
 
     // ---- 查找 ----
@@ -556,7 +568,7 @@ impl Preview {
         let query = self.query.read(cx).value();
         self._find = Task::ready(());
         self.current = 0;
-        match &self.view {
+        match &mut self.view {
             View::Text(editor) => editor.update(cx, |e, cx| {
                 // 只有 ASCII 不分大小写，与 `find::matches` 一致。
                 e.set_search_query(query.to_string(), true, cx);
@@ -570,6 +582,8 @@ impl Preview {
                 let rendered = md.state.read(cx).rendered_text();
                 let found = find::matches(rendered.as_str().as_bytes(), query.as_bytes());
                 self.found = Found::Ranges(found.map(|at| at..at + query.len()).collect());
+                // 新内容还没解析完时，这次算的是旧内容，解析完要再来一次。
+                md.searched = (rendered.source() == &*md.text).then(|| md.text.clone());
                 self.mark_current(reveal, cx);
             }
             View::Table(table) => {
@@ -732,6 +746,8 @@ impl Preview {
             Kind::Csv => file.size <= load::CSV_LIMIT,
             _ => false,
         };
+        // 每 MB 要排约 2 秒，这么大的内容一点就会卡住几十秒。
+        let can_wrap = self.text_len <= load::TEXT_LIMIT as usize;
         let this = cx.entity().downgrade();
         div()
             .flex()
@@ -791,7 +807,7 @@ impl Preview {
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_source(window, cx))),
                         )
                     })
-                    .when(text, |d| {
+                    .when(text && can_wrap, |d| {
                         d.child(
                             tool("wrap", "自动换行", Some(self.wraps()))
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx))),
@@ -895,7 +911,7 @@ impl Preview {
 
     fn markdown(&self, md: &MarkdownView, file: &FileInfo, cx: &App) -> impl IntoElement {
         let c = colors(cx);
-        let folder = file.path.parent().map(Path::to_owned).unwrap_or_default();
+        let (root, file) = (self.root.clone(), file.clone());
         let images = md.images.clone();
         let theme = Theme::global(cx);
         let head = {
@@ -924,7 +940,7 @@ impl Preview {
                 .scrollable(true)
                 .selectable(true)
                 .style(style)
-                .image_source(move |uri| image_source(&folder, uri, &images))
+                .image_source(move |uri| image_source(&root, &file, uri, &images))
                 .on_link_click(|url, _, _, cx| {
                     // 文档可能来自别处，只放行网页和邮件链接。
                     if ["http://", "https://", "mailto:"].iter().any(|s| url.starts_with(s)) {
@@ -1146,17 +1162,25 @@ impl Render for Preview {
     }
 }
 
-/// 文档里的图片：只认本机上的相对路径，不下载网络图片。
-fn image_source(folder: &Path, uri: &SharedUri, shown: &Images) -> ImageSource {
+/// 文档里的图片：只认同一个项目里的相对路径，不下载网络图片。
+fn image_source(root: &Path, file: &FileInfo, uri: &SharedUri, shown: &Images) -> ImageSource {
     let uri: &str = uri.as_ref();
-    let path = folder.join(uri);
-    let local = !uri.contains("://") && !uri.starts_with("data:") && Path::new(uri).is_relative();
-    if !local || !path.is_file() {
-        return ImageSource::from(Path::new("").to_owned());
+    let local = !uri.contains("://") && !uri.starts_with("data:");
+    match local.then(|| file.linked(root, uri)).flatten().filter(|path| is_bitmap(path)) {
+        Some(path) => {
+            let path: Arc<Path> = path.into();
+            shown.lock().unwrap().insert(path.clone());
+            ImageSource::from(path)
+        }
+        None => ImageSource::from(Path::new("").to_owned()),
     }
-    let path: Arc<Path> = path.into();
-    shown.lock().unwrap().insert(path.clone());
-    ImageSource::from(path)
+}
+
+/// GPUI 把认不出格式的都当 SVG，而 SVG 可以再引用磁盘上任意位置的图片，所以只看内容、不看扩展名，只放行位图。
+fn is_bitmap(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(64).read_to_end(&mut head));
+    read.is_ok() && image::guess_format(&head).is_ok()
 }
 
 /// 本地时间，精确到分。

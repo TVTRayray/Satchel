@@ -522,3 +522,96 @@ async fn an_unreadable_task_is_named_and_explained(cx: &mut TestAppContext) {
     ui.refresh(cx);
     ui.until(cx, |w, _| rows(w) == ["a.md"]).await;
 }
+
+/// 最小的 1×1 PNG。
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\0\x05\0\x01\xff\x89\x99=\x1d\0\0\0\0IEND\xaeB`\x82";
+
+#[gpui_kit::test]
+async fn documents_only_show_images_of_their_own_project(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let put = |rel: &str, bytes: &[u8]| {
+        let path = f.base.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let beside = put("store/演示客户/报表/日报/输入资料/图.png", PNG);
+    let near = put("store/演示客户/报表/日报/工作文档/图.png", PNG);
+    put("store/演示客户/别的项目/日报/机密.png", PNG);
+    put("外面.png", PNG);
+    std::os::unix::fs::symlink(f.base.join("外面.png"), near.with_file_name("链接.png")).unwrap();
+    // SVG 能再引用任意位置的图片，伪装成 PNG 也不行。
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image href="/外面.png"/></svg>"#;
+    put("store/演示客户/报表/日报/工作文档/图.svg", svg.as_bytes());
+    put("store/演示客户/报表/日报/工作文档/伪装.png", svg.as_bytes());
+    let links = [
+        "图.png",
+        "../输入资料/图.png",
+        "../../../别的项目/日报/机密.png",
+        "../../../../../外面.png",
+        "链接.png",
+        "图.svg",
+        "伪装.png",
+        "https://example.invalid/a.png",
+    ];
+    let mut text: String = links.map(|link| format!("![说明]({link})\n\n")).concat();
+    // 内嵌的 HTML 写法走的是同一条路。
+    text += "<img src=\"../../../../../外面.png\">\n\n正文末尾\n";
+    f.add("a.md", &text);
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.md").await;
+    ui.until_shows(cx, "正文末尾").await;
+    let mut allowed = vec![near, beside];
+    allowed.sort();
+    ui.until(cx, |_, cx| ui.shell.read(cx).preview.read(cx).images().len() >= 2).await;
+    ui.act(cx, |_, cx| assert_eq!(ui.shell.read(cx).preview.read(cx).images(), allowed));
+}
+
+#[gpui_kit::test]
+async fn find_recounts_when_the_document_changes(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let file = f.add("a.md", "焦率 焦率\n");
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.md").await;
+    ui.until_shows(cx, "焦率").await;
+    ui.act(cx, |w, cx| {
+        w.press("ctrl-f", cx);
+        w.input("焦率", cx);
+    });
+    ui.until(cx, |w, _| label(w, "find-count") == "1 / 2").await;
+    // 变长、变短、长度不变，都要重新数。
+    for (text, expected) in [
+        ("焦率 焦率\n\n新增：焦率、焦率、焦率\n", "1 / 5"),
+        ("焦率 产量\n\n新增：产量、焦率、焦率\n", "1 / 3"),
+        ("焦率\n", "1 / 1"),
+        ("没有了，写得长一些\n", "没有找到"),
+    ] {
+        fs::write(&file.path, text).unwrap();
+        ui.refresh(cx);
+        ui.until(cx, |w, _| label(w, "find-count") == expected).await;
+    }
+}
+
+#[gpui_kit::test]
+async fn find_recounts_after_changing_the_encoding(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    // “焦率 焦率 rate”的 GBK 写法；按 Big5 解出来的不是这几个字。
+    let gbk = b"\xbd\xb9\xc2\xca \xbd\xb9\xc2\xca rate\n";
+    let path = f.add("a.md", "占位").path;
+    fs::write(&path, gbk).unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.md").await;
+    ui.until_shows(cx, "焦率 焦率").await;
+    ui.act(cx, |w, cx| {
+        w.press("ctrl-f", cx);
+        w.input("焦率", cx);
+    });
+    ui.until(cx, |w, _| label(w, "find-count") == "1 / 2").await;
+    let preview = cx.update(|cx| ui.shell.read(cx).preview.clone());
+    for (encoding, expected) in
+        [(Some("Big5"), "没有找到"), (Some("GBK"), "1 / 2"), (Some("UTF-8"), "没有找到"), (None, "1 / 2")]
+    {
+        ui.act(cx, |w, cx| preview.update(cx, |p, cx| p.set_encoding(encoding, w, cx)));
+        ui.until(cx, |w, _| label(w, "find-count") == expected).await;
+    }
+}
