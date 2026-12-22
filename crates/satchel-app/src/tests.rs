@@ -1,6 +1,6 @@
 //! 界面行为的自动测试：无窗口运行，数据都在临时目录里。
 
-use crate::{actions, assets, load::GAP, shell::Shell, store::Store, theme};
+use crate::{actions, assets, listing::Place, load::GAP, shell::Shell, store::Store, theme};
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Entity, Pixels, Point, TestAppContext, Window, WindowBounds, WindowOptions,
     prelude::*,
@@ -451,4 +451,74 @@ async fn slow_wrapping_is_dropped_before_it_repeats(cx: &mut TestAppContext) {
     ui.refresh(cx);
     ui.until_shows(cx, "新的一行").await;
     ui.act(cx, |w, cx| assert!(!wraps(cx) && label(w, "notes").contains("已先关闭自动换行")));
+}
+
+/// 正在看的文件没了之后，窄窗口里点“返回”或按 Esc 都能回到列表。
+#[gpui_kit::test]
+async fn a_vanished_file_leaves_a_way_back(cx: &mut TestAppContext) {
+    for by_key in [false, true] {
+        let f = Fixture::new();
+        f.add("a.sql", "select 1");
+        let file = f.add("b.sql", "select 2");
+        let ui = f.window(cx, 420.);
+        ui.open(cx, "b.sql").await;
+        ui.until_shows(cx, "select 2").await;
+        fs::remove_file(&file.path).unwrap();
+        ui.refresh(cx);
+        ui.until(cx, |w, _| w.try_find("gone").is_some()).await;
+        ui.act(cx, |w, cx| {
+            assert!(w.try_find("file-list").is_none());
+            if by_key { w.press("escape", cx) } else { w.click("back", cx) }
+        });
+        ui.until(cx, |w, _| rows(w) == ["a.sql"]).await;
+        ui.act(cx, |w, _| assert_eq!(w.find("file-list").focused(), Some(true)));
+    }
+
+    // 宽窗口里焦点原来在正文中，正文没了之后快捷键仍然有效。
+    let f = Fixture::new();
+    f.add("a.sql", "select 1");
+    let file = f.add("b.sql", "select 2");
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "b.sql").await;
+    ui.until_shows(cx, "select 2").await;
+    ui.act(cx, |w, cx| w.press("enter", cx));
+    fs::remove_file(&file.path).unwrap();
+    ui.refresh(cx);
+    ui.until(cx, |w, _| w.try_find("gone").is_some()).await;
+    ui.act(cx, |w, cx| {
+        assert!(w.try_find("back").is_none());
+        w.press("down", cx);
+    });
+    ui.until_shows(cx, "select 1").await;
+}
+
+#[gpui_kit::test]
+async fn an_unreadable_task_is_named_and_explained(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.md", "正文");
+    let other = NewFile { task: Some("周报".into()), name: Some("b.md".into()), ..NewFile::default() };
+    f.agent().add(Input::Reader(&mut "周".as_bytes()), &other).unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.md").await;
+    ui.until_shows(cx, "正文").await;
+
+    let record = f.base.join("store/演示客户/报表/日报/.meta.json");
+    let good = fs::read_to_string(&record).unwrap();
+    fs::write(&record, r#"{ "format": 2 }"#).unwrap();
+    ui.refresh(cx);
+    let explained = |text: String| text.contains("演示客户/报表/日报") && text.contains("更新版本");
+    ui.until(cx, |w, _| rows(w) == ["b.md"]).await;
+    ui.act(cx, |w, _| {
+        assert!(explained(label(w, "notices")), "{}", label(w, "notices"));
+        // 不说成被删除了。
+        assert!(explained(label(w, "gone")), "{}", label(w, "gone"));
+    });
+    // 点到那个任务，说明原因，而不是“还没有文件”。
+    let place = Place::Task(satchel_core::ProjectName::new("演示客户", "报表").unwrap(), "日报".into());
+    ui.act(cx, |w, cx| ui.shell.update(cx, |s, cx| s.go(place, w, cx)));
+    ui.until(cx, |w, _| explained(label(w, "no-rows"))).await;
+
+    fs::write(&record, good).unwrap();
+    ui.refresh(cx);
+    ui.until(cx, |w, _| rows(w) == ["a.md"]).await;
 }

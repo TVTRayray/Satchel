@@ -21,6 +21,8 @@ use std::{
 pub const TEXT_INDEX_LIMIT: usize = 5 * 1024 * 1024;
 /// 表结构或文本提取规则变了就加一。
 const SCHEMA: i64 = 1;
+/// 记在 `size` 里，表示这一行还没有提取过文本。
+const BARE: i64 = -1;
 
 pub(crate) struct Index {
     db: Connection,
@@ -117,21 +119,33 @@ impl Index {
         Ok(out)
     }
 
+    /// 只留下附加信息，内容等文件重新读得到时再提取。
+    pub fn keep(&self, path: &str, entry: &Entry) -> Result<()> {
+        let json = serde_json::to_string(entry).expect("内部结构总能转成 JSON");
+        self.db.execute(
+            "INSERT OR REPLACE INTO files VALUES (NULL, ?1, ?2, ?3, 0, 0, 0, 0, 0)",
+            params![path, json, BARE],
+        )?;
+        Ok(())
+    }
+
     /// 写入一行；`file` 是磁盘上的文件，内容变了才重新提取文本。
     pub fn put(&self, node: &Node, file: &Path) -> Result<()> {
         let (path, entry) = (node.path.to_string(), &node.entry);
         let old: Option<(i64, String, bool)> = self
             .db
-            .query_row("SELECT id, entry, partial FROM files WHERE path = ?1", [&path], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row(
+                "SELECT id, entry, partial FROM files WHERE path = ?1 AND size <> ?2",
+                params![path, BARE],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?;
-        if let Some((rowid, json, partial)) = old {
-            if serde_json::from_str::<Entry>(&json).is_ok_and(|e| e.hash == entry.hash) {
-                return self.write_row(Some(rowid), &path, node, partial).map(drop);
-            }
-            self.remove(&path)?;
+        if let Some((rowid, json, partial)) = old
+            && serde_json::from_str::<Entry>(&json).is_ok_and(|e| e.hash == entry.hash)
+        {
+            return self.write_row(Some(rowid), &path, node, partial).map(drop);
         }
+        self.remove(&path)?;
         let doc = extract(file);
         let rowid = self.write_row(None, &path, node, doc.as_ref().is_some_and(|d| d.1))?;
         if let Some((text, _)) = doc {

@@ -1081,6 +1081,50 @@ fn unreadable_registrations_are_not_named_to_others() {
 }
 
 #[test]
+fn an_unreadable_task_is_only_described_to_those_who_may_see_it() {
+    let env = Env::new();
+    env.put("code", "a.md", b"x");
+    env.put("other", "b.md", b"y");
+    let record = env.dir("store/甲方/报表/日报/.meta.json");
+    let newer = r#"{ "format": 2 }"#;
+    fs::write(&record, newer).unwrap();
+    let commands: [&[&str]; 9] = [
+        &["list"],
+        &["list", "--json"],
+        &["status"],
+        &["status", "--json"],
+        &["search", "y"],
+        &["path", "b.md"],
+        &["path", "没有.md"],
+        &["trash"],
+        &["reindex"],
+    ];
+    let mentioned = |cwd: &str, args: &[&str]| {
+        let out = env.run(cwd, args);
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        ["日报/.meta", "报表/日报", "更新版本"].iter().any(|s| text.contains(s))
+    };
+    for args in commands {
+        assert!(!mentioned("other", args), "{args:?}");
+    }
+    env.permissions("view = false\ncross_project = true");
+    for args in commands {
+        assert!(!mentioned("code", args), "{args:?}");
+    }
+    // 不能看也能新增；存不进去时只说去哪里看原因。
+    let out = env.pipe("code", &["add", "-", "--name", "c.md", "--task", "日报"], b"z");
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.code() == Some(1) && message.contains("请用户在界面里查看原因"), "{message}");
+    assert!(!message.contains("更新版本"), "{message}");
+    // 有权的人看得到是哪个任务、为什么。
+    env.permissions("");
+    assert!(mentioned("code", &["status"]));
+    env.permissions("cross_project = true");
+    assert!(mentioned("other", &["status"]));
+    assert_eq!(fs::read_to_string(&record).unwrap(), newer);
+}
+
+#[test]
 fn reserved_names_and_leading_hyphens() {
     let env = Env::new();
     for by in ["我", "外部"] {

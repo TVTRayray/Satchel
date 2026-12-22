@@ -29,4 +29,4 @@ pub use index::TEXT_INDEX_LIMIT;
 pub use layout::{VERSION_SIZE_LIMIT, VersionRecord, keeps_versions};
 pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, Usage, is_log, printable};
 pub use project::{BrokenProject, Project, RepoRef};
-pub use scan::{EXTERNAL, Warning};
+pub use scan::{EXTERNAL, Warning, is_under};

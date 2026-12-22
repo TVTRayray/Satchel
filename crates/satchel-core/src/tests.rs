@@ -359,14 +359,235 @@ fn broken_meta_is_set_aside_and_rebuilt_from_the_index() {
     assert_eq!(f.names(), ["a.md"]);
 }
 
+/// `日报` 里有一个改过一次的 `a.md`，`周报` 和 `乙方/接口` 里各有一个文件。返回 `a.md` 的编号。
+fn with_neighbours(f: &Fixture) -> String {
+    let id = f.add("a.md", "第一版内容").id;
+    f.write("a.md", "第二版内容").unwrap();
+    let new = |project: Option<ProjectName>, task: &str, name: &str| NewFile {
+        project,
+        task: Some(task.into()),
+        name: Some(name.into()),
+        ..NewFile::default()
+    };
+    f.agent().add(Input::Reader(&mut "周".as_bytes()), &new(None, "周报", "b.md")).unwrap();
+    let other = ProjectName::new("乙方", "接口").unwrap();
+    f.human().add(Input::Reader(&mut "乙".as_bytes()), &new(Some(other), "联调", "c.md")).unwrap();
+    id
+}
+
+/// 让 `日报` 的记录变成更新版本写的，返回原来的和现在的内容。
+fn seal(f: &Fixture) -> (String, String) {
+    let good = fs::read_to_string(f.disk(".meta.json")).unwrap();
+    let newer = good.replacen("\"format\": 1", "\"format\": 2", 1);
+    assert_ne!(good, newer);
+    fs::write(f.disk(".meta.json"), &newer).unwrap();
+    (good, newer)
+}
+
+fn assert_intact(f: &Fixture, id: &str) {
+    let info = f.agent().locate(&target("a.md")).unwrap();
+    assert_eq!((info.id.as_str(), info.source.as_str()), (id, "Claude"));
+    assert_eq!(info.tags, ["报表"]);
+    assert_eq!(f.content("a.md", Some(1)), "第一版内容");
+    // 全文搜索也要恢复。
+    assert_eq!(f.agent().search(&["第二版内容".into()], &Filter::default(), 9).unwrap().total, 1);
+}
+
 #[test]
-fn newer_format_is_left_alone() {
+fn unreadable_meta_only_affects_its_own_task() {
     let f = Fixture::new();
-    f.add("a.md", "一");
-    let newer = r#"{ "format": 2, "files": [] }"#;
-    fs::write(f.disk(".meta.json"), newer).unwrap();
-    assert_eq!(code(f.agent().list(&Filter::default())), "bad_root");
+    let id = with_neighbours(&f);
+    let (good, newer) = seal(&f);
+
+    // 其他任务和项目照常读写。
+    assert_eq!(f.names(), ["b.md"]);
+    f.write("b.md", "周二").unwrap();
+    let everything = f.human().overview().unwrap();
+    assert_eq!(everything.files.len(), 2);
+    // 界面要能说出是哪个任务、为什么。
+    let (task, reason) = everything.sealed.iter().next().unwrap();
+    assert_eq!((everything.sealed.len(), task.as_str()), (1, "甲方/报表/日报"));
+    assert!(reason.contains("更新版本"), "{reason}");
+    assert!(everything.tasks.iter().any(|(_, task)| task == "日报"));
+    assert!(everything.warnings.iter().any(|w| &w.path == task && w.urgent && w.message.contains(reason.as_str())));
+    // 找里面的文件时说明原因，而不是只说没有。
+    let missing = f.agent().locate(&target("a.md")).unwrap_err();
+    assert!(missing.code() == "not_found" && missing.to_string().contains("甲方/报表/日报"), "{missing}");
+
+    // 不算被删除，不改动记录；期间外部放进来的文件也先不动。
+    fs::write(f.disk("工作文档/new.md"), "外部新文件").unwrap();
+    f.names();
+    assert!(f.human().trash(&Scope::All).unwrap().entries.is_empty());
+    assert!(!f.alerts(&f.human()).iter().any(|a| a.contains("删除")));
     assert_eq!(fs::read_to_string(f.disk(".meta.json")).unwrap(), newer);
+    let aside = |e: &fs::DirEntry| e.file_name().to_string_lossy().contains(".bad-");
+    assert!(!fs::read_dir(f.disk("")).unwrap().flatten().any(|e| aside(&e)));
+
+    fs::write(f.disk(".meta.json"), good).unwrap();
+    assert_eq!(f.names(), ["a.md", "b.md", "new.md"]);
+    assert_intact(&f, &id);
+    assert!(f.human().overview().unwrap().sealed.is_empty());
+}
+
+#[test]
+fn nothing_is_put_into_a_task_whose_meta_is_unreadable() {
+    let f = Fixture::new();
+    with_neighbours(&f);
+    let gone = f.add("gone.md", "删掉的");
+    let trash_id = f.agent().delete(&target("gone.md")).unwrap().trash_id;
+    seal(&f);
+    let before = tree(&f.dir("store/甲方"));
+    let new = NewFile { task: Some("日报".into()), name: Some("x.sql".into()), ..NewFile::default() };
+    for satchel in [f.agent(), f.human()] {
+        let new = NewFile { project: Some(ProjectName::new("甲方", "报表").unwrap()), ..new.clone() };
+        let refused = satchel.add(Input::Reader(&mut "x".as_bytes()), &new).unwrap_err();
+        assert!(refused.code() == "corrupt" && refused.to_string().contains("更新版本"), "{refused}");
+        let to = Destination { task: Some("日报".into()), ..Destination::default() };
+        assert_eq!(code(satchel.relocate(&target("甲方/报表/周报/工作文档/b.md"), &to)), "corrupt");
+        assert_eq!(code(satchel.restore(&trash_id, None)), "corrupt");
+        assert_eq!(code(satchel.restore(&trash_id, Some("别名.md"))), "corrupt");
+    }
+    assert_eq!(tree(&f.dir("store/甲方")), before);
+    let entries = f.agent().trash(&Scope::Current).unwrap().entries;
+    assert_eq!((entries.len(), entries[0].name.as_str()), (1, gone.name.as_str()));
+
+    // “公共”还没登记时，也不因为一次被拒绝的存入而登记。
+    let rules = f.dir("store/甲方/公共/规范");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(rules.join(".meta.json"), r#"{ "format": 2 }"#).unwrap();
+    let new = NewFile { task: Some("规范".into()), ..shared("y.md") };
+    let refused = f.agent().add(Input::Reader(&mut "y".as_bytes()), &new).unwrap_err();
+    // 看不到“公共”的只知道现在不能存。
+    assert!(refused.code() == "corrupt" && !refused.to_string().contains("版本"), "{refused}");
+    assert!(!f.dir("store/甲方/公共/.project.json").exists());
+}
+
+#[test]
+fn every_kind_of_unreadable_meta_is_waited_out() {
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    type Step<'a> = Box<dyn Fn(&Fixture) + 'a>;
+    let cases: [(&str, Step, Step); 6] = [
+        (
+            "没有权限",
+            Box::new(|f| mode(&f.disk(".meta.json"), 0o000)),
+            Box::new(|f| mode(&f.disk(".meta.json"), 0o644)),
+        ),
+        (
+            "被换成目录",
+            Box::new(|f| {
+                fs::rename(f.disk(".meta.json"), f.dir("saved")).unwrap();
+                fs::create_dir(f.disk(".meta.json")).unwrap();
+            }),
+            Box::new(|f| {
+                fs::remove_dir(f.disk(".meta.json")).unwrap();
+                fs::rename(f.dir("saved"), f.disk(".meta.json")).unwrap();
+            }),
+        ),
+        (
+            "被换成符号链接",
+            Box::new(|f| {
+                fs::rename(f.disk(".meta.json"), f.dir("saved")).unwrap();
+                symlink(f.dir("saved"), f.disk(".meta.json")).unwrap();
+            }),
+            Box::new(|f| {
+                fs::remove_file(f.disk(".meta.json")).unwrap();
+                fs::rename(f.dir("saved"), f.disk(".meta.json")).unwrap();
+            }),
+        ),
+        // 不能另存后重建；标签只有索引里还有。
+        (
+            "损坏而目录不可写",
+            Box::new(|f| {
+                fs::write(f.disk(".meta.json"), "{ 坏了").unwrap();
+                mode(&f.disk(""), 0o555);
+            }),
+            Box::new(|f| mode(&f.disk(""), 0o755)),
+        ),
+        // 能写不能列：如果照常存入，会用残缺的记录盖掉原来的。
+        ("任务目录列不出来", Box::new(|f| mode(&f.disk(""), 0o300)), Box::new(|f| mode(&f.disk(""), 0o755))),
+        (
+            "项目目录列不出来",
+            Box::new(|f| mode(&f.dir("store/甲方/报表"), 0o300)),
+            Box::new(|f| mode(&f.dir("store/甲方/报表"), 0o755)),
+        ),
+    ];
+    for (name, break_it, fix_it) in cases {
+        let f = Fixture::new();
+        let id = with_neighbours(&f);
+        break_it(&f);
+        let everything = f.human().overview().unwrap();
+        // 用 root 运行时权限拦不住，没有可测的。
+        let ignored = everything.files.iter().any(|file| file.name == "a.md");
+        if !ignored {
+            assert!(everything.files.iter().any(|file| file.name == "c.md"), "{name}");
+            assert_eq!(everything.sealed.len(), 1, "{name}");
+            let new = NewFile { task: Some("日报".into()), name: Some("x.md".into()), ..NewFile::default() };
+            assert_eq!(code(f.agent().add(Input::Reader(&mut "x".as_bytes()), &new)), "corrupt", "{name}");
+        }
+        // 重建索引也不能把只有索引里还有的标签丢掉。
+        f.human().reindex().unwrap();
+        fix_it(&f);
+        assert_intact(&f, &id);
+        assert!(f.human().overview().unwrap().sealed.is_empty(), "{name}");
+        assert!(f.human().trash(&Scope::All).unwrap().entries.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_copy_of_an_unreadable_task_does_not_take_over_its_ids() {
+    let f = Fixture::new();
+    let id = with_neighbours(&f);
+    let copy = f.dir("store/甲方/报表/日报副本");
+    fs::create_dir_all(copy.join("工作文档")).unwrap();
+    fs::copy(f.disk(".meta.json"), copy.join(".meta.json")).unwrap();
+    fs::copy(f.disk("工作文档/a.md"), copy.join("工作文档/a.md")).unwrap();
+    let (good, _) = seal(&f);
+    let copied = f.agent().locate(&target("日报副本/工作文档/a.md")).unwrap();
+    assert!(copied.id != id && copied.tags == ["报表"]);
+    f.write("日报副本/工作文档/a.md", "只改副本").unwrap();
+    fs::write(f.disk(".meta.json"), good).unwrap();
+    assert_eq!(f.versions("日报/工作文档/a.md").len(), 1);
+    assert_eq!(f.agent().locate(&target("日报/工作文档/a.md")).unwrap().id, id);
+}
+
+#[test]
+fn an_interrupted_write_waits_for_an_unreadable_task() {
+    let f = Fixture::new();
+    let id = with_neighbours(&f);
+    hook::disable_exchange();
+    at_step("moved-aside", || panic!("被杀"));
+    killed_at(&f, "moved-aside", |s| {
+        let _ = s.write(&target("a.md"), Input::Reader(&mut "第三版".as_bytes()));
+    });
+    let (good, _) = seal(&f);
+    let user = f.human();
+    assert_eq!(user.overview().unwrap().files.len(), 2);
+    assert!(!f.disk("工作文档/a.md").exists());
+    assert!(f.alerts(&user).iter().any(|a| a.contains("无法收尾") && a.contains("更新版本")));
+    fs::write(f.disk(".meta.json"), good).unwrap();
+    assert_intact(&f, &id);
+    assert!(swap_is_empty(&f));
+}
+
+#[test]
+fn an_unwritable_task_does_not_stop_the_others() {
+    let f = Fixture::new();
+    let id = with_neighbours(&f);
+    fs::write(f.disk("工作文档/a.md"), "外部改过").unwrap();
+    fs::set_permissions(f.disk(""), fs::Permissions::from_mode(0o555)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(f.names(), ["a.md", "b.md"]);
+        assert_eq!(f.versions("a.md").len(), 2);
+    }
+    let writable = fs::write(f.disk("probe"), "").is_ok();
+    let agent = f.agent();
+    agent.list(&Filter::default()).unwrap();
+    let told = f.alerts(&agent);
+    fs::set_permissions(f.disk(""), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(writable || told.iter().any(|a| a.contains("没能写进 .meta.json")), "{told:?}");
+    f.names();
+    f.drop_index();
+    assert_eq!((f.agent().locate(&target("a.md")).unwrap().id, f.versions("a.md").len()), (id, 2));
 }
 
 #[test]

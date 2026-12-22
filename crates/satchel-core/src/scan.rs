@@ -51,6 +51,9 @@ pub(crate) struct Snapshot {
     unreadable: BTreeMap<String, Entry>,
     /// 全部任务目录，含空的。
     pub tasks: BTreeSet<String>,
+    /// 整个不能动的目录和原因：记录读不出来的任务，或者读不了的客户、项目、任务目录。
+    /// 里面的文件不出现在 `nodes` 里，也绝不往里写。
+    pub sealed: BTreeMap<String, String>,
     /// 每次扫描都会重新发现的情况。只出现一次的事件另记在 [`Alert`] 里。
     pub warnings: Vec<Warning>,
 }
@@ -58,6 +61,9 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     /// 由内存中的状态重写一个任务的 `.meta.json`。
     pub fn write_meta(&self, layout: &Layout, task_key: &str) -> Result<()> {
+        if let Some((_, reason)) = self.sealed(task_key) {
+            return Err(Error::Corrupt(format!("任务 {task_key} 暂时不能写入：{reason}")));
+        }
         let prefix = format!("{task_key}/");
         let live = self.nodes.iter().map(|(path, node)| (path, &node.entry));
         let files: BTreeMap<String, Entry> = live
@@ -69,6 +75,12 @@ impl Snapshot {
             return Ok(());
         }
         fsx::write_json(&layout.tmp(), &path, &TaskMeta { format: FORMAT, files })
+    }
+
+    /// `path` 所在的、不能动的目录和原因。
+    pub fn sealed(&self, path: &str) -> Option<(&str, &str)> {
+        let found = self.sealed.iter().find(|(dir, _)| is_under(path, dir));
+        found.map(|(dir, reason)| (dir.as_str(), reason.as_str()))
     }
 
     fn warn(&mut self, path: impl Into<String>, message: impl Into<String>) {
@@ -98,19 +110,24 @@ impl Walk<'_> {
     /// `rel` 的层级：0 存放路径，1 客户，2 项目，3 任务，更深是任务里的子目录。
     fn dir(&mut self, rel: &str, depth: usize) -> Result<()> {
         let abs = self.layout.root.join(rel);
+        if depth == 3 {
+            self.snap.tasks.insert(rel.to_owned());
+        }
         let entries = match fs::read_dir(&abs) {
             // 根目录读不了时整个操作都不能继续。
             Err(e) if depth == 0 => return Err(e).at("读取存放路径", &abs),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.snap.tasks.remove(rel);
+                return Ok(());
+            }
             Err(e) => {
-                self.block(rel, &e);
+                self.block_all(rel, depth, &e);
                 return Ok(());
             }
             Ok(entries) => entries,
         };
-        if depth == 3 {
-            self.snap.tasks.insert(rel.to_owned());
-            self.meta(rel)?;
+        if depth == 3 && !self.meta(rel) {
+            return Ok(());
         }
         for entry in entries {
             let entry = match entry {
@@ -133,7 +150,7 @@ impl Walk<'_> {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    self.block(&path, &e);
+                    self.block_all(&path, depth + 1, &e);
                     continue;
                 }
             };
@@ -157,17 +174,29 @@ impl Walk<'_> {
         self.blocked.push(rel.to_owned());
     }
 
-    fn meta(&mut self, task_key: &str) -> Result<()> {
+    /// 一点也没读到的目录。读不到任务的记录就不能改写它，所以任务和更上层的整个不能动。
+    fn block_all(&mut self, rel: &str, depth: usize, error: &io::Error) {
+        self.block(rel, error);
+        if depth <= 3 {
+            self.snap.sealed.insert(rel.to_owned(), format!("读取失败：{error}"));
+        }
+    }
+
+    /// 读任务的记录。读不了时整个任务都不能动，返回 `false`。
+    fn meta(&mut self, task_key: &str) -> bool {
         let path = self.layout.meta_path(task_key);
         let meta = match fsx::read_json::<TaskMeta>(&path) {
-            Err(Error::Corrupt(message)) => {
-                self.damaged.push((task_key.to_owned(), message));
-                self.dirty.insert(task_key.to_owned());
-                return Ok(());
-            }
             Err(e) => {
-                // 没有这份记录就不知道哪些是新文件，不能继续改写。
-                return Err(e);
+                if let Some(reason) = self.layout.sealed_by(task_key, &e) {
+                    // 没有这份记录就不知道哪些是新文件，收录或改写都可能弄丢东西。
+                    let message = "这个任务暂时不能用：里面的文件没有显示，也不会改动，修好后自动恢复";
+                    self.snap.warn_unreadable(task_key, format!("{message}。原因：{reason}"));
+                    self.snap.sealed.insert(task_key.to_owned(), reason);
+                    return false;
+                }
+                self.damaged.push((task_key.to_owned(), e.to_string()));
+                self.dirty.insert(task_key.to_owned());
+                return true;
             }
             Ok(meta) => meta,
         };
@@ -192,8 +221,13 @@ impl Walk<'_> {
             // 哈希不合格时照常往下走：与实际内容对不上，会按外部改动重新计算，标签得以保留。
             self.metas.insert(path, entry);
         }
-        Ok(())
+        true
     }
+}
+
+/// 相对存放路径的位置：`path` 就是 `dir`，或者在它里面。
+pub fn is_under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn join(rel: &str, name: &str) -> String {
@@ -244,12 +278,16 @@ pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
     walk.dir("", 0)?;
     let Walk { files, metas, blocked, mut dirty, damaged, mut alerts, mut snap, .. } = walk;
     set_damaged_aside(layout, damaged, &files, &rows)?;
-    let mut known = merge_known(metas, &rows, &files, &mut dirty);
+    // 不能动的目录里的文件状态不明，索引里的记录原样留着。
+    for (path, row) in &rows {
+        if snap.sealed(path).is_some() {
+            snap.unreadable.insert(path.clone(), row.entry.clone());
+        }
+    }
+    let mut known = merge_known(layout, metas, &rows, &files, &snap.unreadable, &mut dirty);
 
     // 目录暂时读不了，不等于文件被删了。
-    let is_blocked = |path: &str| {
-        blocked.iter().any(|b| path == b || path.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/')))
-    };
+    let is_blocked = |path: &str| blocked.iter().any(|b| is_under(path, b));
     let hidden: Vec<String> = known.keys().filter(|p| !files.contains_key(*p) && is_blocked(p)).cloned().collect();
     for path in hidden {
         if let Some(entry) = known.remove(&path) {
@@ -370,14 +408,24 @@ pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
     }
     layout.add_alerts(&alerts)?;
 
+    let mut unsaved = Vec::new();
     for task_key in &dirty {
         // 整个任务目录都没了，就没有地方也没有必要写。
-        if snap.tasks.contains(task_key) {
-            snap.write_meta(layout, task_key)?;
+        if !snap.tasks.contains(task_key) || snap.sealed(task_key).is_some() {
+            continue;
+        }
+        match snap.write_meta(layout, task_key) {
+            // 多半是这个任务的目录不可写，不该挡住其他任务。索引里有一份，下次再写。
+            Err(e @ Error::Io { .. }) => unsaved.push((task_key, e)),
+            other => other?,
         }
     }
+    let all_saved = unsaved.is_empty();
+    for (task_key, e) in unsaved {
+        snap.warn_unreadable(task_key, format!("标签、来源等记录没能写进 .meta.json，之后会再试：{e}"));
+    }
     sync_index(layout, index, &snap, &rows)?;
-    for id in &reclaimed {
+    for id in reclaimed.iter().filter(|_| all_saved) {
         layout.remove_trash_dir(id);
     }
     // 删除刚写完记录就中断，文件其实还在原处。
@@ -410,22 +458,34 @@ fn set_damaged_aside(
 
 /// 合并 `.meta.json` 与索引里的记录，并保证编号不重复。`.meta.json` 优先；
 /// 索引只补 `.meta.json` 丢失的部分（例如整个任务目录被删或文件损坏）。
+///
+/// `untouched` 是不能动的任务里的文件，不参与合并，但它们的编号不能让别处占用。
 fn merge_known(
+    layout: &Layout,
     metas: BTreeMap<String, Entry>,
     rows: &HashMap<String, Row>,
     files: &BTreeMap<String, (StorePath, Stat)>,
+    untouched: &BTreeMap<String, Entry>,
     dirty: &mut BTreeSet<String>,
 ) -> BTreeMap<String, Entry> {
+    // 文件已经不在那里的，是移动做到一半，编号归新位置。
+    let in_place = |path: &str| fs::symlink_metadata(layout.root.join(path)).is_ok();
+    let taken: HashSet<&str> =
+        untouched.iter().filter(|(path, _)| in_place(path)).map(|(_, entry)| entry.id.as_str()).collect();
     let mut by_id: HashMap<&str, Vec<&String>> = HashMap::new();
     for (path, entry) in &metas {
         by_id.entry(&entry.id).or_default().push(path);
     }
     // 编号重复：用户复制了整个任务目录，或移动做到一半。原来那份保留编号，其余换新的。
     let mut losers = HashSet::new();
-    for (id, paths) in by_id.iter().filter(|(_, paths)| paths.len() > 1) {
+    for (id, paths) in &by_id {
+        if taken.contains(id) {
+            losers.extend(paths.iter().map(|p| (*p).clone()));
+            continue;
+        }
         let rank =
             |p: &&&String| (!files.contains_key(**p), rows.get(**p).is_none_or(|r| r.entry.id != *id), (**p).clone());
-        let keeper = paths.iter().min_by_key(rank).expect("至少两个");
+        let keeper = paths.iter().min_by_key(rank).expect("至少一个");
         losers.extend(paths.iter().filter(|p| *p != keeper).map(|p| (*p).clone()));
     }
     let ids: HashSet<String> = by_id.keys().map(|id| id.to_string()).collect();
@@ -441,7 +501,7 @@ fn merge_known(
         known.insert(path, entry);
     }
     for (path, row) in rows {
-        if ids.contains(&row.entry.id) || known.contains_key(path) {
+        if ids.contains(&row.entry.id) || known.contains_key(path) || untouched.contains_key(path) {
             continue;
         }
         if let Some(parsed) = StorePath::parse(path) {

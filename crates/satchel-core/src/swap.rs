@@ -196,6 +196,9 @@ fn finish(layout: &Layout, dir: &Path) -> Result<()> {
     let path = StorePath::parse(&record.path).ok_or_else(|| Error::Corrupt("记录里的位置不合格".into()))?;
     let (held, aside) = (dir.join("held"), dir.join("aside"));
     if aside.exists() {
+        if let Some(reason) = layout.sealed(&path.task_key()) {
+            return Err(Error::Corrupt(format!("所在的任务暂时不能写入，修好后会接着收尾：{reason}")));
+        }
         // 原文件已移走、新内容还没放进去：放回原位。
         let abs = layout.locate(&path, true)?;
         if fsx::rename_noreplace(&aside, &abs).is_err() {

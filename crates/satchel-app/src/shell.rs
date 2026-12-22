@@ -26,9 +26,10 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
-use satchel_core::{FileInfo, Overview, Usage, Warning, printable};
+use satchel_core::{FileInfo, Overview, Usage, Warning, is_under, printable};
 use std::{
     ops::Range,
+    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -59,8 +60,8 @@ pub struct Shell {
     finder: Finder,
     input: Entity<InputState>,
     selected: Option<String>,
-    /// 刚才还选中、现在已经不在的文件。
-    gone: Option<String>,
+    /// 刚才还选中、现在已经不在的文件，以及怎么回事。
+    gone: Option<(String, String)>,
     pub preview: Entity<Preview>,
 
     /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
@@ -236,8 +237,12 @@ impl Shell {
             // 按编号跟着走，改名和移动后仍是同一个文件。
             let file = overview.files.iter().find(|f| &f.id == id).cloned();
             if file.is_none() {
-                self.gone = self.preview.read(cx).file().map(|f| f.name.clone());
+                self.gone = self.preview.read(cx).file().map(|f| (f.name.clone(), why_gone(&overview, f)));
                 self.selected = None;
+                // 正文连同焦点一起消失，快捷键会失灵，所以交还给列表。
+                if !self.nav_focus.is_focused(window) && !self.input.focus_handle(cx).is_focused(window) {
+                    window.focus(&self.list_focus, cx);
+                }
             }
             self.preview.update(cx, |p, cx| p.show(file, window, cx));
         }
@@ -309,7 +314,7 @@ impl Shell {
         }
     }
 
-    fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if self.listing.query.place != place {
             self.listing.query.place = place;
             self.requery(window, cx);
@@ -913,7 +918,13 @@ impl Shell {
     fn no_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let searching = self.finder.active();
         let filtered = self.listing.query.extra_filters() > 0 || self.listing.query.usage.is_some();
+        let place = &self.listing.query.place;
+        let sealed = self.overview.as_ref().and_then(|o| {
+            let partly = || if filtered { None } else { place.partly_sealed(o) };
+            place.sealed(o).or_else(partly)
+        });
         let no_projects = self.overview.as_ref().is_some_and(|o| o.projects.is_empty() && o.files.is_empty());
+        let mut label = None;
         let body = if let (Some(e), true) = (&self.finder.failed, searching) {
             blank("搜索没有完成", e.clone(), cx)
         } else if searching && self.finder.running {
@@ -921,6 +932,10 @@ impl Shell {
         } else if searching {
             let elsewhere = self.listing.query.place != Place::All && !self.finder.everywhere;
             blank("没有找到", if elsewhere { "换个词，或扩大到全部项目。" } else { "换个词试试。" }, cx)
+        } else if let Some((dir, why)) = sealed {
+            let hint = format!("{}：{}。里面的文件没有改动，修好后会自动出现。", printable(dir), printable(why));
+            label = Some(hint.clone());
+            blank("这里的文件暂时读不了", hint, cx)
         } else if filtered {
             blank("没有符合条件的文件", "换一个用途，或清除筛选。", cx).child(
                 button("reset-filter", "显示全部").mt(px(8.)).on_click(cx.listener(|this, _, window, cx| {
@@ -940,7 +955,7 @@ impl Shell {
         } else {
             blank("这里还没有文件", "用命令行存入后会自动出现：", cx).child(command("satchel add 文件路径", cx))
         };
-        let body = body.id("no-rows").test_support();
+        let body = body.id("no-rows").when_some(label, |d, label| d.aria_label(label)).test_support();
         div().track_focus(&self.list_focus).flex_1().overflow_y_scrollbar().child(body)
     }
 
@@ -1044,8 +1059,15 @@ fn lasting_notices(overview: &Overview) -> Vec<Warning> {
     broken.chain(overview.warnings.iter().cloned()).chain(trash).collect()
 }
 
+/// 正在看的文件不见了的原因。读不了和被删除是两回事。
+fn why_gone(overview: &Overview, file: &FileInfo) -> String {
+    let path = file.path.strip_prefix(&overview.root).ok().and_then(Path::to_str).unwrap_or_default();
+    let unreadable = overview.warnings.iter().find(|w| w.urgent && !w.path.is_empty() && is_under(path, &w.path));
+    unreadable.map_or_else(|| "它可能被删除了，或者正在被移动。".into(), notice_text)
+}
+
 fn notice_text(warning: &Warning) -> String {
-    if warning.path.is_empty() || warning.message.contains(&warning.path) {
+    if warning.path.is_empty() {
         printable(&warning.message)
     } else {
         format!("{}：{}", printable(&warning.path), printable(&warning.message))
@@ -1113,9 +1135,16 @@ impl Render for Shell {
             let show_list = !narrow || !self.detail_open;
             let show_detail = !narrow || self.detail_open;
             let detail = match &self.gone {
-                Some(name) => {
-                    let text = format!("“{name}”已经不在这里了");
-                    blank(text, "它可能被删除了，或者正在被移动。", cx).id("gone").test_support().into_any_element()
+                Some((name, why)) => {
+                    let text = format!("“{}”现在看不到了", printable(name));
+                    let back = button("back", "返回").mt(px(8.)).on_click(cx.listener(|this, _, window, cx| {
+                        this.detail_open = false;
+                        window.focus(&this.list_focus, cx);
+                        cx.notify();
+                    }));
+                    let page = blank(text, why.clone(), cx).id("gone").aria_label(why.clone()).test_support();
+                    // 窄窗口里没有列表，焦点和返回都要由这一页接住。
+                    page.when(narrow, |d| d.track_focus(&self.list_focus).child(back)).into_any_element()
                 }
                 None => self.preview.clone().into_any_element(),
             };

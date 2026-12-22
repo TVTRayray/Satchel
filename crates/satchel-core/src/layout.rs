@@ -422,6 +422,25 @@ impl Layout {
         self.root.join(task_key).join(".meta.json")
     }
 
+    /// 任务的 `.meta.json` 读不出来，又不能另存后重建：由更新版本写入、没有权限、不是普通文件，
+    /// 或者损坏了而目录不可写。这时整个任务都不能动，返回原因。
+    pub fn sealed_by(&self, task_key: &str, error: &Error) -> Option<String> {
+        let writable = || {
+            use rustix::fs::Access;
+            rustix::fs::access(self.root.join(task_key), Access::WRITE_OK | Access::EXEC_OK).is_ok()
+        };
+        match error {
+            Error::Corrupt(_) if writable() => None,
+            Error::Corrupt(message) => Some(format!("{message}，任务目录又不可写，没法另存后重建")),
+            other => Some(other.to_string()),
+        }
+    }
+
+    pub fn sealed(&self, task_key: &str) -> Option<String> {
+        let error = fsx::read_json::<TaskMeta>(&self.meta_path(task_key)).err()?;
+        self.sealed_by(task_key, &error)
+    }
+
     // ---- 基线与旧版本 ----
 
     fn object_path(&self, hash: &str) -> PathBuf {

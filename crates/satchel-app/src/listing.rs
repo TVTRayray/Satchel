@@ -2,7 +2,7 @@
 
 use gpui_kit::{Pixels, px};
 use jiff::{Span, Timestamp, Zoned};
-use satchel_core::{FileInfo, Filter, Overview, ProjectName, Scope, SearchResult, Usage};
+use satchel_core::{FileInfo, Filter, Overview, ProjectName, Scope, SearchResult, Usage, is_under};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 导航里选中的位置。
@@ -21,6 +21,29 @@ impl Place {
             Place::Project(p) | Place::Task(p, _) => Some(p),
             _ => None,
         }
+    }
+
+    /// 相对存放路径的位置；全部文件为空。
+    fn path(&self) -> String {
+        match self {
+            Place::All => String::new(),
+            Place::Client(c) => c.clone(),
+            Place::Project(p) => p.to_string(),
+            Place::Task(p, t) => format!("{p}/{t}"),
+        }
+    }
+
+    /// 这里整个读不了时，是哪个目录、什么原因。
+    pub fn sealed<'a>(&self, overview: &'a Overview) -> Option<(&'a str, &'a str)> {
+        let here = self.path();
+        overview.sealed.iter().find(|(dir, _)| is_under(&here, dir)).map(|(dir, why)| (dir.as_str(), why.as_str()))
+    }
+
+    /// 这里面有一部分读不了时，第一处是哪个目录、什么原因。
+    pub fn partly_sealed<'a>(&self, overview: &'a Overview) -> Option<(&'a str, &'a str)> {
+        let here = self.path();
+        let inside = |dir: &str| here.is_empty() || is_under(dir, &here);
+        overview.sealed.iter().find(|(dir, _)| inside(dir)).map(|(dir, why)| (dir.as_str(), why.as_str()))
     }
 
     pub fn title(&self) -> String {
@@ -377,6 +400,7 @@ mod tests {
                 file("乙方/接口/能耗/d.md", &["接口"], 200),
             ],
             unreadable_trash: vec![],
+            sealed: BTreeMap::new(),
             warnings: vec![],
             alerts: vec![],
         }

@@ -6,7 +6,7 @@ use crate::{
     fsx::{self, FORMAT, Staged, Stat},
     git,
     index::Index,
-    layout::{Alert, BrokenTrash, Entry, Layout, TrashItem, TrashRecord, VersionRecord, keeps_versions},
+    layout::{Alert, BrokenTrash, Entry, Layout, TaskMeta, TrashItem, TrashRecord, VersionRecord, keeps_versions},
     names::{
         DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, StorePath, Usage, check_name, printable, shown,
     },
@@ -18,7 +18,7 @@ use crate::{
 use jiff::Timestamp;
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -312,6 +312,8 @@ pub struct Overview {
     /// 最近修改的在前。
     pub files: Vec<FileInfo>,
     pub unreadable_trash: Vec<UnreadableTrash>,
+    /// 整个不能动的目录和原因，位置相对存放路径。多半是某个任务的记录读不出来；里面的文件不在 `files` 里。
+    pub sealed: BTreeMap<String, String>,
     /// 每次扫描都会重新发现的情况，问题解决后自己消失。
     pub warnings: Vec<Warning>,
     /// 只发生一次的事。这里只是看，仍留在磁盘上，用户看过后用 [`Satchel::dismiss_alerts`] 去掉。
@@ -614,7 +616,17 @@ impl Satchel {
                 if scope.is_none() && self.caller.agent {
                     self.current_project()?;
                 }
-                return Err(Error::NotFound(format!("没有找到文件“{}”。可用 satchel list 查看", printable(file))));
+                let mut message = format!("没有找到文件“{}”。可用 satchel list 查看", printable(file));
+                let in_scope = |dir: &str| {
+                    scope.is_none_or(|s| {
+                        let project = s.to_string();
+                        scan::is_under(dir, &project) || scan::is_under(&project, dir)
+                    })
+                };
+                for (dir, _) in session.snap.sealed.iter().filter(|(d, _)| in_scope(d) && self.can_view_path(d)) {
+                    message.push_str(&format!("\n注意 {} 暂时读不了，文件可能在里面", printable(dir)));
+                }
+                return Err(Error::NotFound(message));
             }
             many => {
                 let mut message = format!("“{}”对应不止一个文件，请写成“任务/用途/文件名”或用编号", printable(file));
@@ -815,6 +827,7 @@ impl Satchel {
             tasks: tasks.collect(),
             files: self.select(&session, None, &Filter::default()).into_iter().map(|(_, file)| file).collect(),
             unreadable_trash: self.visible_broken(self.layout.trash()?.1, None),
+            sealed: session.snap.sealed,
             warnings: session.snap.warnings,
             alerts: self.layout.peek_alerts().into_iter().map(Warning::from).collect(),
         })
@@ -938,6 +951,7 @@ impl Satchel {
         let (staged, source) = self.stage_input(input, new.remove_source, advice)?;
 
         let mut session = self.begin()?;
+        self.check_sealed(&session, &path)?;
         let registry = Registry::load(&self.layout)?;
         if registry.get(&project).is_none() {
             let known_client = registry.projects.iter().any(|p| p.name.client == project.client);
@@ -1007,6 +1021,13 @@ impl Satchel {
         let stat = Stat::from(&file.metadata().at("读取", path)?);
         let staged = fsx::stage(&self.layout.tmp(), &mut file)?;
         Ok((staged, remove.then_some((real, stat))))
+    }
+
+    /// 去向所在的任务读不了时，什么都不能往里放。
+    fn check_sealed(&self, session: &Session, path: &StorePath) -> Result<()> {
+        let Some((_, reason)) = session.snap.sealed(&path.task_key()) else { return Ok(()) };
+        let why = if self.can_view(&path.project) { reason } else { "请用户在界面里查看原因" };
+        Err(Error::Corrupt(format!("任务“{}”暂时不能存入，没有改动任何文件。{why}", printable(&path.task))))
     }
 
     fn place_new(&self, from: &Path, to: &Path, path: &StorePath) -> Result<()> {
@@ -1146,6 +1167,7 @@ impl Satchel {
         if path == node.path {
             return Ok(Changed { file: self.info(&node), changed: false, saved_version: None });
         }
+        self.check_sealed(&session, &path)?;
         let from = self.layout.locate(&node.path, false)?;
         // 从日志改成普通文件后开始留版本，要先补一份基线。
         self.ensure_baseline(&node, path.name(), &from)?;
@@ -1245,6 +1267,7 @@ impl Satchel {
                 None => name.to_owned(),
             };
         }
+        self.check_sealed(&session, &path)?;
         let mut entry = item.record.entry.clone();
         if session.snap.nodes.values().any(|n| n.entry.id == entry.id) {
             entry.id = fsx::new_id();
@@ -1268,11 +1291,36 @@ impl Satchel {
 
     // ---- 维护 ----
 
+    /// 任务的记录读不出来时，标签和来源可能只有索引里还有，重建时要带过去。
+    fn unreadable_rows(&self) -> Vec<(String, Entry)> {
+        // 索引自己坏了就没有可带的。
+        let rows = Index::open(&self.index_file).and_then(|index| index.rows()).unwrap_or_default();
+        let mut unreadable = HashMap::new();
+        rows.into_iter()
+            .filter(|(path, _)| {
+                let Some(task) = StorePath::parse(path).map(|p| p.task_key()) else { return false };
+                *unreadable
+                    .entry(task)
+                    .or_insert_with_key(|task| fsx::read_json::<TaskMeta>(&self.layout.meta_path(task)).is_err())
+            })
+            .map(|(path, row)| (path, row.entry))
+            .collect()
+    }
+
     /// 丢掉索引，按存放路径里的内容重建。受“查看”控制；索引缺失或损坏时的自动重建不经过这里。
     pub fn reindex(&self) -> Result<Reindexed> {
         self.check_switch(Action::View)?;
         let lock = self.layout.lock()?;
+        let kept = self.unreadable_rows();
         Index::delete(&self.index_file)?;
+        if !kept.is_empty() {
+            let index = Index::open(&self.index_file)?;
+            index.begin()?;
+            for (path, entry) in &kept {
+                index.keep(path, entry)?;
+            }
+            index.commit()?;
+        }
         let session = self.begin_locked(lock)?;
         Ok(Reindexed {
             files: session.snap.nodes.values().filter(|n| self.can_view(&n.path.project)).count(),
