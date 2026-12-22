@@ -26,6 +26,6 @@ pub use config::{Config, Permissions};
 pub use error::{Error, Result};
 pub use index::TEXT_INDEX_LIMIT;
 pub use layout::{VERSION_SIZE_LIMIT, VersionRecord, keeps_versions};
-pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, Usage, printable};
+pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, Usage, printable};
 pub use project::{BrokenProject, Project, RepoRef};
 pub use scan::{EXTERNAL, Warning};

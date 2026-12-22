@@ -9,12 +9,16 @@ const OVERVIEW: &str = "\
 用途有四种：输入资料、工作文档、交付物、日志临时；不写时按文件类型判断。
 没有写任务的文件放在“未归类”。修改会自动留下旧版本，删除只进回收站。
 
+每个客户有一个“公共”项目，存放跨项目资料。在该客户的任何项目里都能往里新增，但不能修改、移动、
+删除或恢复里面的文件；要列出、搜索或读取，得同时打开“查看”和“跨项目访问”。其他客户的“公共”不能写。
+
 指明文件时可以写：文件名、用途/文件名、任务/用途/文件名、绝对路径或文件编号。重名时会列出候选。
 
 常用：
   satchel status                                       当前项目、权限和任务
   satchel add 口径说明.md --task 焦炭日报                存入一个文件
   echo '内容' | satchel add - --name 笔记.md            直接存入，不在代码目录留文件
+  satchel add 接口约定.md --shared                      存到当前客户的“公共”，供它的各个项目共用
   satchel search 换秤                                   全文搜索
   satchel read 口径说明.md                              读取内容
 
@@ -51,6 +55,7 @@ pub enum Command {
     /// 存入文件（“新增”权限）
     ///
     /// 默认复制，原文件不动。同名文件已存在时拒绝，不会覆盖。
+    /// 加 --shared 存到当前客户的“公共”，不需要“跨项目访问”权限。存入之后不能再改，标签和用途要一次写好。
     Add(AddArgs),
     /// 列出文件，最近修改的在前（“查看”权限）
     #[command(visible_alias = "ls")]
@@ -137,7 +142,10 @@ pub struct AddArgs {
     /// 存好后删除原文件。原文件在 git 仓库里时拒绝，以免改动项目
     #[arg(long = "move")]
     pub remove_source: bool,
-    /// 项目，默认是当前项目。不能写入其他项目
+    /// 存到当前客户的“公共”，还没有时自动建立
+    #[arg(long, conflicts_with = "project")]
+    pub shared: bool,
+    /// 项目，默认是当前项目。除了当前客户的“公共”，不能写入其他项目
     #[arg(long, value_name = "客户/项目")]
     pub project: Option<ProjectName>,
 }

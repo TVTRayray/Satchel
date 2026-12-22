@@ -178,8 +178,11 @@ pub(crate) fn recover(layout: &Layout) -> Result<()> {
         }
         if let Err(reason) = finish(layout, &dir) {
             // 不能删，也不能因此挡住所有命令；每次都提示，直到有人处理。
+            // 原因里可能带有文件位置，看得出属于哪个文件时按它过滤。
+            let record = fsx::read_json::<SwapRecord>(&dir.join("record.json")).ok().flatten();
+            let path = record.map(|r| r.path).filter(|p| StorePath::parse(p).is_some()).unwrap_or_default();
             let message = format!("有一次写入中断后无法收尾，内容还在 {}：{reason}", dir.display());
-            layout.add_alerts(&[Alert::new("", message)])?;
+            layout.add_alerts(&[Alert::new(path, message)])?;
         }
     }
     Ok(())

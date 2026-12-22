@@ -1355,6 +1355,96 @@ fn hidden_projects_answer_the_same_whether_or_not_a_file_exists() {
     assert_eq!(code(f.agent().delete(&target(&theirs.id))), "permission_denied");
 }
 
+fn shared(name: &str) -> NewFile {
+    let project = ProjectName { client: "甲方".into(), name: SHARED_PROJECT.into() };
+    NewFile { project: Some(project), name: Some(name.into()), ..NewFile::default() }
+}
+
+fn add_shared(satchel: &Satchel, name: &str) -> Result<Added> {
+    satchel.add(Input::Reader(&mut "共用".as_bytes()), &shared(name))
+}
+
+#[test]
+fn shared_project_is_set_up_whatever_was_there_before() {
+    let marker = |f: &Fixture| f.dir("store/甲方/公共/.project.json");
+    let registered = |f: &Fixture| f.human().projects().unwrap().projects.iter().any(|p| p.name.name == SHARED_PROJECT);
+
+    // 建好目录、还没登记时被杀，下次接着做。
+    let f = Fixture::new();
+    at_step("project-dir", || panic!("被杀"));
+    killed_at(&f, "project-dir", |s| drop(add_shared(s, "a.md")));
+    assert!(marker(&f).parent().unwrap().is_dir() && !marker(&f).exists());
+    add_shared(&f.agent(), "a.md").unwrap();
+    assert!(registered(&f));
+
+    // 有人已经手工建好目录并放了文件。
+    let f = Fixture::new();
+    let own = f.dir("store/甲方/公共/接口/工作文档/人放的.md");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::write(&own, "人放的").unwrap();
+    add_shared(&f.agent(), "a.md").unwrap();
+    assert!(registered(&f));
+    assert_eq!(fs::read_to_string(&own).unwrap(), "人放的");
+    assert_eq!(f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap().len(), 2);
+    // 登记过的不重写。
+    let before = fs::read(marker(&f)).unwrap();
+    add_shared(&f.agent(), "b.md").unwrap();
+    assert_eq!(fs::read(marker(&f)).unwrap(), before);
+
+    // 是符号链接、文件，或登记文件读不出来：拒绝，什么都不动。
+    let f = Fixture::new();
+    let place = f.dir("store/甲方/公共");
+    symlink(f.dir("other"), &place).unwrap();
+    assert_eq!(code(add_shared(&f.agent(), "a.md")), "invalid");
+    assert_eq!(fs::read_dir(f.dir("other")).unwrap().count(), 0);
+    fs::remove_file(&place).unwrap();
+    fs::write(&place, "是个文件").unwrap();
+    assert_eq!(code(add_shared(&f.agent(), "a.md")), "already_exists");
+    assert_eq!(fs::read_to_string(&place).unwrap(), "是个文件");
+    fs::remove_file(&place).unwrap();
+    fs::create_dir(&place).unwrap();
+    fs::write(marker(&f), "坏了").unwrap();
+    assert_eq!(code(add_shared(&f.agent(), "a.md")), "corrupt");
+    assert_eq!(fs::read_to_string(marker(&f)).unwrap(), "坏了");
+    assert_eq!(fs::read_dir(&place).unwrap().count(), 1);
+}
+
+#[test]
+fn moving_into_the_shared_project_is_refused_for_agents_only() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    add_shared(&f.agent(), "b.md").unwrap();
+    let before = tree(&f.dir("store/甲方"));
+    let to = Destination { project: shared("").project, ..Destination::default() };
+    let error = f.agent().relocate(&target("a.md"), &to).unwrap_err();
+    assert!(error.code() == "permission_denied" && error.to_string().contains("只能新增文件"), "{error}");
+    assert_eq!(tree(&f.dir("store/甲方")), before);
+    // 界面里的人不受限制。
+    f.human().relocate(&target("a.md"), &to).unwrap();
+    f.human().delete(&target("b.md")).unwrap();
+}
+
+#[test]
+fn an_unfinished_write_elsewhere_is_not_described_to_others() {
+    let mut f = Fixture::new();
+    add_shared(&f.agent(), "机密.md").unwrap();
+    let path = "甲方/公共/未归类/工作文档/机密.md";
+    let dir = f.dir("store/.swap/eeeeeeeeeeee");
+    fs::create_dir(&dir).unwrap();
+    // 原位置的上级变成了文件，放不回去；报错原因里带有完整路径。
+    let entry = r#"{"id":"aaaaaaaaaaaa","source":"我","added_at":"2026-12-22T00:00:00Z","changed_at":"2026-12-22T00:00:00Z","changed_by":"我","hash":"","size":0}"#;
+    fs::write(dir.join("record.json"), format!(r#"{{"format":1,"path":"{path}/x.md","old":{entry},"new_hash":""}}"#))
+        .unwrap();
+    fs::write(dir.join("aside"), "还在").unwrap();
+    let ours = f.agent();
+    add_shared(&ours, "b.md").unwrap();
+    assert!(f.alerts(&ours).is_empty());
+    f.permissions.cross_project = true;
+    let ours = f.agent();
+    ours.list(&Filter::default()).unwrap();
+    assert!(f.alerts(&ours)[0].contains("机密.md"));
+}
+
 #[test]
 fn reindex_follows_the_view_switch_and_counts_only_visible_files() {
     let mut f = Fixture::new();

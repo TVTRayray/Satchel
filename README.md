@@ -34,6 +34,7 @@ cross_project = false
 ```sh
 satchel project register --client 某客户 --name 某项目
 satchel add 口径说明.md --task 日报
+satchel add 接口约定.md --shared   # 存到该客户各项目共用的“公共”
 satchel search 口径
 satchel --help
 ```

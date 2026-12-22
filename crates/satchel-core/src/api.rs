@@ -7,7 +7,7 @@ use crate::{
     git,
     index::Index,
     layout::{BrokenTrash, Entry, Layout, TrashItem, TrashRecord, VersionRecord, keeps_versions},
-    names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, StorePath, Usage, check_name, printable},
+    names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, StorePath, Usage, check_name, printable},
     project::{BrokenProject, Project, Registry, RepoRef},
     scan::{self, EXTERNAL, Node, Snapshot, Warning},
     swap,
@@ -365,6 +365,15 @@ impl Satchel {
         if action == Action::View {
             return self.check_cross();
         }
+        if self.is_shared(project) {
+            if action == Action::Add {
+                return Ok(());
+            }
+            return Err(Error::Denied(format!(
+                "{} 里只能新增文件，不能修改、改名、移动、改标签、删除或恢复。命令没有执行",
+                printable(&project.to_string())
+            )));
+        }
         Err(Error::Denied(format!(
             "不能写入其他项目：{} 不是当前目录所属的项目{}。命令没有执行",
             printable(&project.to_string()),
@@ -378,6 +387,16 @@ impl Satchel {
 
     fn is_current(&self, project: &ProjectName) -> bool {
         self.current.as_ref().is_some_and(|c| &c.name == project)
+    }
+
+    /// 当前项目所属客户的“公共”。不看它建没建立。
+    fn is_shared(&self, project: &ProjectName) -> bool {
+        project.name == SHARED_PROJECT && self.current.as_ref().is_some_and(|c| c.name.client == project.client)
+    }
+
+    /// 当前项目所属客户的“公共”，存放跨项目资料。没有时在第一次存入时自动建立。
+    pub fn shared_project(&self) -> Result<ProjectName> {
+        Ok(ProjectName { client: self.current_project()?.client.clone(), name: SHARED_PROJECT.into() })
     }
 
     /// 提示信息里带有文件名，同样要按查看权限过滤。空路径表示与具体项目无关。
@@ -753,8 +772,13 @@ impl Satchel {
         let (staged, source) = self.stage_input(input, new.remove_source, advice)?;
 
         let mut session = self.begin()?;
-        if Registry::load(&self.layout)?.get(&project).is_none() {
-            return Err(Error::NotFound(format!("没有登记项目 {project}")));
+        let registry = Registry::load(&self.layout)?;
+        if registry.get(&project).is_none() {
+            let known_client = registry.projects.iter().any(|p| p.name.client == project.client);
+            if project.name != SHARED_PROJECT || !known_client {
+                return Err(Error::NotFound(format!("没有登记项目 {project}")));
+            }
+            registry.register(&self.layout, &project, Vec::new())?;
         }
         let now = Timestamp::now();
         let entry = Entry {
@@ -767,10 +791,14 @@ impl Satchel {
             hash: staged.hash.clone(),
             size: staged.size,
         };
+        let abs = self.layout.locate(&path, true)?;
+        // 先看一眼，免得被拒绝时白留一份基线；真正保证不覆盖的是改名那一步。
+        if fs::symlink_metadata(&abs).is_ok() {
+            return Err(self.taken(&path));
+        }
         if keeps_versions(&name, staged.size) {
             self.layout.keep_object(&staged)?;
         }
-        let abs = self.layout.locate(&path, true)?;
         self.place_new(&staged.path, &abs, &path)?;
         staged.placed();
         let node = self.commit(&mut session, None, path, entry)?;
@@ -816,11 +844,18 @@ impl Satchel {
 
     fn place_new(&self, from: &Path, to: &Path, path: &StorePath) -> Result<()> {
         fsx::rename_noreplace(from, to).map_err(|source| match source.kind() {
-            io::ErrorKind::AlreadyExists => Error::Exists(format!(
-                "{} 已存在，没有覆盖。请换个文件名，或用 satchel write 修改它",
-                printable(&path.in_project())
-            )),
+            io::ErrorKind::AlreadyExists => self.taken(path),
             _ => Error::Io { context: format!("写入 {} 失败", printable(&to.display().to_string())), source },
+        })
+    }
+
+    fn taken(&self, path: &StorePath) -> Error {
+        let shown = printable(&path.in_project());
+        // 存进“公共”时看不到、也改不了那里的文件，只说名字不能用。
+        Error::Exists(if self.caller.agent && !self.is_current(&path.project) {
+            format!("“{shown}”这个名字已被占用，没有存入。请换个文件名")
+        } else {
+            format!("{shown} 已存在，没有覆盖。请换个文件名，或用 satchel write 修改它")
         })
     }
 

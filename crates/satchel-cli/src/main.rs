@@ -300,7 +300,7 @@ fn add(satchel: &Satchel, a: AddArgs) -> Result<Output, Failure> {
         return Err(Error::Invalid("--name 和从标准输入读取只能用于单个文件".into()).into());
     }
     let new = NewFile {
-        project: a.project,
+        project: if a.shared { Some(satchel.shared_project()?) } else { a.project },
         task: a.task,
         usage: a.usage,
         name: a.name,

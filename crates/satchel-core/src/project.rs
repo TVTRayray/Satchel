@@ -158,6 +158,7 @@ impl Registry {
             return Err(Error::Corrupt(broken.message.clone()));
         }
         let path = layout.project_dir(name)?.join(FILE);
+        fsx::checkpoint("project-dir");
         let file = ProjectFile { format: FORMAT, registered_at: project.registered_at, repos: project.repos.clone() };
         fsx::write_json(&layout.tmp(), &path, &file)?;
         Ok(project)

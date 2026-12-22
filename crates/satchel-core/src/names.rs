@@ -6,6 +6,8 @@ use std::{fmt, path::Path, str::FromStr};
 
 pub const DEFAULT_CLIENT: &str = "个人";
 pub const DEFAULT_TASK: &str = "未归类";
+/// 每个客户存放跨项目资料的项目名。
+pub const SHARED_PROJECT: &str = "公共";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Usage {

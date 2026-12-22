@@ -364,6 +364,186 @@ fn hidden_files_are_not_named_in_messages() {
     assert!(!env.ok("code", &["status"]).contains("机密任务"));
 }
 
+// ---- 当前客户的“公共” ----
+
+const SHARED: &str = "甲方/公共";
+
+#[test]
+fn shared_files_can_be_added_but_not_changed() {
+    let env = Env::new();
+    // 只受“新增”控制：其余四个开关全关也能存；第一次存入时自动建立。
+    env.permissions("view = false\nedit = false\ndelete = false\ncross_project = false");
+    assert!(!env.ok("code", &["project", "list"]).contains("公共"));
+    let args = ["add", "-", "--shared", "--name", "约定.md", "--task", "接口", "--use", "交付物", "--tag", "共用,接口"];
+    let out = env.pipe("code", &args, "第一份".as_bytes());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8(out.stdout).unwrap().contains("甲方/公共/接口/交付物/约定.md"));
+    assert!(env.ok("code", &["project", "list"]).contains(SHARED));
+    // 写明项目名是一样的，worktree 里也可以。
+    let out = env.pipe("wt/报表-修复", &["add", "-", "--project", SHARED, "--name", "b.md"], b"b");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // 开关全开也不能改。文件存不存在，答复都一样。
+    env.permissions("cross_project = true");
+    let listed = env.json("code", &["list", "--project", SHARED]);
+    assert_eq!(names(&listed, "files"), ["b.md", "约定.md"]);
+    let file = listed["files"].as_array().unwrap().iter().find(|f| f["name"] == "约定.md").unwrap();
+    assert_eq!(file["tags"], serde_json::json!(["共用", "接口"]));
+    let id = file["id"].as_str().unwrap();
+    let path = file["path"].as_str().unwrap();
+    env.put("code", "mine.md", b"mine");
+    let before = env.snapshot("store", &[".tmp"]);
+    let mut denied = 0;
+    for target in [vec!["约定.md", "--project", SHARED], vec!["没有.md", "--project", SHARED], vec![id], vec![path]]
+    {
+        for (command, rest) in [
+            ("write", vec!["--from", "README.md"]),
+            ("mv", vec!["--name", "x.md"]),
+            ("mv", vec!["--task", "别处"]),
+            ("tag", vec!["--add", "x"]),
+            ("rm", vec![]),
+            ("revert", vec!["--to", "1"]),
+        ] {
+            let (code, message) = env.fail("code", &[&[command], &target[..], &rest].concat());
+            assert_eq!(code, 3, "{command} {target:?}: {message}");
+            assert!(message.contains("只能新增文件"), "{message}");
+            denied += 1;
+        }
+    }
+    assert_eq!(denied, 24);
+    // 当前项目的文件也移不进“公共”：移动命令没有换项目的写法，任务名也夹带不进去。
+    assert_eq!(env.fail("code", &["mv", "mine.md", "--project", SHARED, "--task", "x"]).0, 3);
+    assert_eq!(env.fail("code", &["mv", "mine.md", "--task", "../公共/接口"]).0, 1);
+    assert!(env.snapshot("store", &[".tmp"]) == before);
+
+    // 人删进回收站的，agent 看得到也不能恢复。
+    fs::remove_file(path).unwrap();
+    let trash = env.json("code", &["trash", "--project", SHARED]);
+    let trash_id = trash["trash"][0]["trash_id"].as_str().unwrap();
+    let before = env.snapshot("store", &[".tmp"]);
+    assert_eq!(env.fail("code", &["restore", trash_id]).0, 3);
+    assert_eq!(env.fail("code", &["restore", trash_id, "--name", "x.md"]).0, 3);
+    assert!(env.snapshot("store", &[".tmp"]) == before);
+}
+
+#[test]
+fn shared_additions_are_refused_when_they_should_be() {
+    let env = Env::new();
+    env.ok("home", &["project", "register", "--client", "乙方", "--name", "公共", "--no-repo"]);
+    env.put("code", "mine.md", b"mine");
+    let source = env.dir("code/README.md");
+    let source = source.to_str().unwrap();
+    let before = env.snapshot("store", &[".tmp"]);
+    let refused = |cwd: &str, args: &[&str], code: i32, text: &str| {
+        let (got, message) = env.fail(cwd, &[&["add", source], args].concat());
+        assert_eq!(got, code, "{args:?}: {message}");
+        assert!(message.contains(text), "{args:?}: {message}");
+        assert!(env.snapshot("store", &[".tmp"]) == before, "{args:?}");
+    };
+    // “新增”关着；被拒绝时也不顺手建出“公共”。
+    env.permissions("add = false\ncross_project = true");
+    refused("code", &["--shared"], 3, "“新增”权限已关闭");
+    // 其他客户的“公共”，已有的和没有的。
+    env.permissions("cross_project = true");
+    refused("code", &["--project", "乙方/公共"], 3, "不能写入其他项目");
+    refused("code", &["--project", "丙方/公共"], 3, "不能写入其他项目");
+    // 不在任何已登记的项目里。
+    refused("home", &["--shared"], 6, "不属于任何已登记的项目");
+    refused("home", &["--project", SHARED], 3, "不能写入其他项目");
+    refused("home", &["--project", "乙方/公共"], 3, "不能写入其他项目");
+    // 两种写法只能用一种。
+    refused("code", &["--shared", "--project", SHARED], 2, "--project");
+}
+
+#[test]
+fn a_taken_shared_name_is_refused_without_telling_more() {
+    let env = Env::new();
+    let add = |name: &str, content: &str| {
+        env.pipe("code", &["add", "-", "--shared", "--name", name, "--task", "接口"], content.as_bytes())
+    };
+    assert!(add("a.md", "原来的").status.success());
+    assert!(add("机密清单.md", "机密内容").status.success());
+    let before = env.snapshot("store", &[".tmp"]);
+    let out = add("a.md", "后来的");
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(message.contains("这个名字已被占用") && !message.contains("satchel write"), "{message}");
+    assert!(!message.contains("机密"), "{message}");
+    assert!(env.snapshot("store", &[".tmp"]) == before);
+
+    // 看的命令仍要同时打开“查看”和“跨项目访问”。
+    let path = env.dir("store/甲方/公共/接口/工作文档/机密清单.md");
+    let look: [&[&str]; 6] = [
+        &["list", "--project", SHARED],
+        &["search", "机密", "--project", SHARED],
+        &["read", "机密清单.md", "--project", SHARED],
+        &["path", path.to_str().unwrap()],
+        &["versions", "机密清单.md", "--project", SHARED],
+        &["trash", "--project", SHARED],
+    ];
+    for switches in ["", "view = false\ncross_project = true"] {
+        env.permissions(switches);
+        for args in look {
+            assert_eq!(env.fail("code", args).0, 3, "{switches:?} {args:?}");
+        }
+    }
+    env.permissions("cross_project = true");
+    for args in look {
+        env.ok("code", args);
+    }
+}
+
+#[test]
+fn adding_shared_files_does_not_reveal_what_happened_there() {
+    let env = Env::new();
+    let add = |name: &str| {
+        let out = env.pipe("code", &["add", "-", "--shared", "--name", name, "--task", "接口"], b"x");
+        assert!(out.status.success());
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    add("机密.md");
+    add("机密.log");
+    let dir = env.dir("store/甲方/公共/接口");
+    for switches in ["", "view = false", "view = false\ncross_project = true"] {
+        env.permissions(switches);
+        // 外部删除、记录损坏、新放进来的文件和收不进来的链接，都是别人的事。
+        let _ = fs::remove_file(dir.join("工作文档/机密.md"));
+        let _ = fs::remove_file(dir.join("日志临时/机密.log"));
+        fs::write(dir.join(".meta.json"), "坏了").unwrap();
+        fs::write(dir.join("机密新增.md"), "y").unwrap();
+        let _ = std::os::unix::fs::symlink("/nonexistent", dir.join("机密链接"));
+        let said = add(&format!("n{}.md", switches.len()));
+        assert!(!said.contains("机密") && !said.contains("提示"), "{switches:?}: {said}");
+        assert!(!env.ok("code", &["status"]).contains("机密"), "{switches:?}");
+    }
+    // 提示没有丢，留给有权看到的人。
+    env.permissions("cross_project = true");
+    let out = env.run("code", &["list", "--all"]);
+    assert!(String::from_utf8(out.stderr).unwrap().contains("机密.md 已被外部删除"));
+}
+
+#[test]
+fn shared_project_is_created_once_and_survives_reindexing() {
+    let env = Env::new();
+    std::thread::scope(|scope| {
+        for i in 0..10 {
+            let env = &env;
+            scope.spawn(move || {
+                let args = ["add", "-", "--shared", "--name", &format!("f{i}.md"), "--tag", "共用"];
+                let out = env.pipe("code", &args, b"x");
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            });
+        }
+    });
+    env.permissions("cross_project = true");
+    let look = || (env.ok("code", &["project", "list", "--json"]), env.ok("code", &["list", "--all", "--json"]));
+    let before = look();
+    assert_eq!(before.0.matches("公共").count(), 1);
+    fs::remove_dir_all(env.dir("data/satchel")).unwrap();
+    assert!(look() == before);
+    assert_eq!(names(&env.json("code", &["list", "--project", SHARED]), "files").len(), 10);
+}
+
 // ---- 搜索与读取 ----
 
 #[test]
