@@ -279,7 +279,10 @@ pub struct UnreadableTrash {
 #[derive(Debug)]
 pub struct Projects {
     pub projects: Vec<Project>,
+    /// 登记读不出来的，只列有权看到的。
     pub broken: Vec<BrokenProject>,
+    /// 登记读不出来、又无权看到的有几个；关掉“查看”时不给。
+    pub hidden_broken: usize,
 }
 
 #[derive(Debug)]
@@ -290,8 +293,10 @@ pub struct Status {
     pub current: Option<Project>,
     /// 当前项目的任务；没有查看权限时为空。
     pub tasks: Vec<String>,
-    /// 登记文件读不出来的项目。当前目录可能正属于其中一个。
+    /// 登记文件读不出来的项目，只列有权看到的。当前目录可能正属于其中一个。
     pub broken_projects: Vec<BrokenProject>,
+    /// 登记读不出来、又无权看到的有几个；关掉“查看”时不给。
+    pub hidden_broken_projects: usize,
     pub unreadable_trash: Vec<UnreadableTrash>,
     pub warnings: Vec<Warning>,
 }
@@ -408,7 +413,7 @@ impl Satchel {
     /// 关掉“查看”就是什么都不能看，所以看其他项目要同时打开“查看”和“跨项目访问”。
     fn authorize(&self, action: Action, project: &ProjectName) -> Result<()> {
         self.check_switch(action)?;
-        if !self.caller.agent || self.is_current(project) {
+        if self.owns(project) {
             return Ok(());
         }
         if action == Action::View {
@@ -434,8 +439,10 @@ impl Satchel {
         self.authorize(Action::View, project).is_ok()
     }
 
-    fn is_current(&self, project: &ProjectName) -> bool {
-        self.current.as_ref().is_some_and(|c| &c.name == project)
+    /// 能不能按开关随意读写。agent 只有当前项目；“公共”除外，即使当前目录登记给了它，也只能往里新增。
+    fn owns(&self, project: &ProjectName) -> bool {
+        !self.caller.agent
+            || (project.name != SHARED_PROJECT && self.current.as_ref().is_some_and(|c| &c.name == project))
     }
 
     /// 当前项目所属客户的“公共”。不看它建没建立。
@@ -465,8 +472,14 @@ impl Satchel {
             let mut message = "当前目录不属于任何已登记的项目。先在代码目录里登记：\
                                satchel project register --client <客户> --name <项目>"
                 .to_owned();
-            for broken in &self.registry.broken {
+            let (visible, hidden) = self.sort_broken(self.registry.broken.clone());
+            for broken in &visible {
                 message.push_str(&format!("\n注意有登记文件读不出来，当前目录可能属于它：{}", broken.message));
+            }
+            if hidden > 0 {
+                message.push_str(&format!(
+                    "\n注意有 {hidden} 个登记读不出来，当前目录可能属于其中一个。请用户在界面里查看"
+                ));
             }
             Error::NotRegistered(message)
         })
@@ -529,6 +542,12 @@ impl Satchel {
         warnings.into_iter().filter(|w| self.can_view_path(&w.path)).collect()
     }
 
+    /// 读不出来的登记：看得到的，和看不到的有几个。关掉“查看”时连个数也不给。
+    fn sort_broken(&self, broken: Vec<BrokenProject>) -> (Vec<BrokenProject>, usize) {
+        let (visible, hidden): (Vec<_>, Vec<_>) = broken.into_iter().partition(|b| self.can_view(&b.name));
+        (visible, if self.check_switch(Action::View).is_ok() { hidden.len() } else { 0 })
+    }
+
     /// 不知道属于哪个项目的条目也要提示，但只给编号和目录。
     fn visible_broken(&self, broken: Vec<BrokenTrash>, only: Option<&ProjectName>) -> Vec<UnreadableTrash> {
         broken
@@ -565,7 +584,7 @@ impl Satchel {
         let scope = target.project.as_ref().or(self.current.as_ref().map(|c| &c.name));
         let mut found: Vec<&Node> = Vec::new();
         let file = target.file.as_str();
-        let visible = |n: &&Node| self.is_current(&n.path.project) || self.can_view(&n.path.project);
+        let visible = |n: &&Node| self.owns(&n.path.project) || self.can_view(&n.path.project);
         let exact = |key: &str| session.snap.nodes.get(key).filter(visible);
         if Path::new(file).is_absolute() {
             if let Some(key) = self.inside_store(Path::new(file)) {
@@ -614,12 +633,13 @@ impl Satchel {
         Ok(node.clone())
     }
 
-    /// 尽早拒绝：明确指定了项目或只能是当前项目时，不必先扫描。
+    /// 尽早拒绝：明确指定了项目时，或当前项目是“公共”、什么都改不了时，不必先扫描。
     fn check_target(&self, action: Action, target: &Target) -> Result<()> {
         self.check_switch(action)?;
-        match &target.project {
-            Some(project) => self.authorize(action, project),
-            None => Ok(()),
+        match (&target.project, &self.current) {
+            (Some(project), _) => self.authorize(action, project),
+            (None, Some(current)) if !self.owns(&current.name) => self.authorize(action, &current.name),
+            _ => Ok(()),
         }
     }
 
@@ -648,7 +668,8 @@ impl Satchel {
 
     pub fn projects(&self) -> Result<Projects> {
         let Registry { projects, broken } = Registry::load(&self.layout)?;
-        Ok(Projects { projects, broken })
+        let (broken, hidden_broken) = self.sort_broken(broken);
+        Ok(Projects { projects, broken, hidden_broken })
     }
 
     pub fn register(&self, registration: &Registration) -> Result<Project> {
@@ -661,17 +682,33 @@ impl Satchel {
         };
         let name = ProjectName::new(registration.client.as_deref().unwrap_or(DEFAULT_CLIENT), &name)?;
         let _lock = self.layout.lock()?;
-        Registry::load(&self.layout)?.register(&self.layout, &name, repos)
+        let registry = Registry::load(&self.layout)?;
+        self.check_readable(&registry, &name)?;
+        registry.register(&self.layout, &name, repos)
+    }
+
+    /// 已有登记但读不出来时不能覆盖。原因里带有路径，只给有权看到的。
+    fn check_readable(&self, registry: &Registry, name: &ProjectName) -> Result<()> {
+        match registry.broken.iter().find(|b| &b.name == name) {
+            Some(broken) if self.can_view(name) => Err(Error::Corrupt(broken.message.clone())),
+            Some(_) => Err(Error::Corrupt(format!(
+                "{} 有登记但读不出来，没有改动。请用户在界面里查看原因",
+                printable(&name.to_string())
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn status(&self) -> Result<Status> {
+        let (broken_projects, hidden_broken_projects) = self.sort_broken(self.registry.broken.clone());
         let mut status = Status {
             root: self.layout.root.clone(),
             config: self.config.path.clone(),
             permissions: self.config.permissions,
             current: self.current.clone(),
             tasks: Vec::new(),
-            broken_projects: self.registry.broken.clone(),
+            broken_projects,
+            hidden_broken_projects,
             unreadable_trash: Vec::new(),
             warnings: Vec::new(),
         };
@@ -679,7 +716,7 @@ impl Satchel {
             return Ok(status);
         }
         let session = self.begin()?;
-        if let Some(current) = &self.current {
+        if let Some(current) = self.current.as_ref().filter(|c| self.can_view(&c.name)) {
             let prefix = format!("{}/", current.name);
             status.tasks =
                 session.snap.tasks.iter().filter_map(|t| t.strip_prefix(&prefix)).map(str::to_owned).collect();
@@ -694,7 +731,11 @@ impl Satchel {
     fn check_scope(&self, scope: &Scope) -> Result<Option<ProjectName>> {
         self.check_switch(Action::View)?;
         match scope {
-            Scope::Current => Ok(Some(self.current_project()?.clone())),
+            Scope::Current => {
+                let name = self.current_project()?;
+                self.authorize(Action::View, name)?;
+                Ok(Some(name.clone()))
+            }
             Scope::Project(name) => {
                 self.authorize(Action::View, name)?;
                 Ok(Some(name.clone()))
@@ -869,6 +910,7 @@ impl Satchel {
             if project.name != SHARED_PROJECT || !known_client {
                 return Err(Error::NotFound(format!("没有登记项目 {project}")));
             }
+            self.check_readable(&registry, &project)?;
             registry.register(&self.layout, &project, Vec::new())?;
         }
         let now = Timestamp::now();
@@ -943,10 +985,10 @@ impl Satchel {
     fn taken(&self, path: &StorePath) -> Error {
         let shown = printable(&path.in_project());
         // 存进“公共”时看不到、也改不了那里的文件，只说名字不能用。
-        Error::Exists(if self.caller.agent && !self.is_current(&path.project) {
-            format!("“{shown}”这个名字已被占用，没有存入。请换个文件名")
-        } else {
+        Error::Exists(if self.owns(&path.project) {
             format!("{shown} 已存在，没有覆盖。请换个文件名，或用 satchel write 修改它")
+        } else {
+            format!("“{shown}”这个名字已被占用，没有存入。请换个文件名")
         })
     }
 
@@ -1142,14 +1184,14 @@ impl Satchel {
     pub fn restore(&self, trash_id: &str, name: Option<&str>) -> Result<FileInfo> {
         self.check_switch(Action::Delete)?;
         if self.caller.agent {
-            self.current_project()?;
+            self.authorize(Action::Delete, self.current_project()?)?;
         }
         if let Some(name) = name {
             check_name("文件", name)?;
         }
         let mut session = self.begin()?;
         let (items, broken) = self.layout.trash()?;
-        let visible = |p: &ProjectName| self.is_current(p) || self.can_view(p);
+        let visible = |p: &ProjectName| self.owns(p) || self.can_view(p);
         let found = items.iter().find(|t| t.id == trash_id && t.present && visible(&t.path.project));
         let item: &TrashItem = found.ok_or_else(|| {
             match broken.iter().find(|b| b.id == trash_id && b.project.as_ref().is_none_or(visible)) {

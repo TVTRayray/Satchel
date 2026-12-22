@@ -170,14 +170,17 @@ fn run(satchel: &Satchel, command: Command) -> Result<Output, Failure> {
     match command {
         Command::Status => Ok(status(satchel)?),
         Command::Project(ProjectCommand::List) => {
-            let Projects { projects, broken } = satchel.projects()?;
-            let empty = if broken.is_empty() { "还没有登记任何项目" } else { "没有读得出来的登记" };
-            let text = lines(projects.iter().map(project_text), empty);
+            let Projects { projects, broken, hidden_broken } = satchel.projects()?;
+            let text = lines(projects.iter().map(project_text), "没有可以列出的登记");
             let projects: Vec<Value> = projects.iter().map(project_json).collect();
             Ok(Output::Listing {
                 records: text,
-                notes: broken_projects_text(&broken),
-                value: json!({ "projects": projects, "broken": broken_projects_json(&broken) }),
+                notes: broken_projects_text(&broken, hidden_broken),
+                value: json!({
+                    "projects": projects,
+                    "broken": broken_projects_json(&broken),
+                    "hidden_broken": hidden_broken,
+                }),
             })
         }
         Command::Project(ProjectCommand::Register(a)) => {
@@ -271,7 +274,10 @@ fn status(satchel: &Satchel) -> Result<Output> {
          权限：新增 {}，查看 {}，修改 {}，删除 {}，跨项目访问 {}",
         match &s.current {
             Some(project) => project_text(project),
-            None if s.broken_projects.is_empty() => "没有登记（见 satchel project register --help）".into(),
+            None if !p.view => "认不出来（没有登记，或登记读不出来）".into(),
+            None if s.broken_projects.is_empty() && s.hidden_broken_projects == 0 => {
+                "没有登记（见 satchel project register --help）".into()
+            }
             None => "认不出来（有登记文件损坏，见下）".into(),
         },
         s.root.display(),
@@ -285,7 +291,7 @@ fn status(satchel: &Satchel) -> Result<Output> {
     if !s.tasks.is_empty() {
         text.push_str(&format!("\n任务：{}", printable(&s.tasks.join("、"))));
     }
-    text.push_str(&broken_projects_text(&s.broken_projects));
+    text.push_str(&broken_projects_text(&s.broken_projects, s.hidden_broken_projects));
     text.push_str(&unreadable_trash_text(&s.unreadable_trash));
     text.push_str(&warnings_text(&s.warnings));
     let value = json!({
@@ -295,6 +301,7 @@ fn status(satchel: &Satchel) -> Result<Output> {
         "permissions": p,
         "tasks": s.tasks,
         "broken_projects": broken_projects_json(&s.broken_projects),
+        "hidden_broken_projects": s.hidden_broken_projects,
         "unreadable_trash": s.unreadable_trash,
         "warnings": warnings_json(&s.warnings),
     });
@@ -537,9 +544,13 @@ fn project_text(p: &Project) -> String {
     printable(&text)
 }
 
-fn broken_projects_text(broken: &[BrokenProject]) -> String {
+fn broken_projects_text(broken: &[BrokenProject], hidden: usize) -> String {
     let line = |b: &BrokenProject| printable(&format!("提示：{} 的登记读不出来：{}", b.name, b.message));
-    broken.iter().map(|b| format!("\n{}", line(b))).collect()
+    let mut text: String = broken.iter().map(|b| format!("\n{}", line(b))).collect();
+    if hidden > 0 {
+        text.push_str(&format!("\n提示：有 {hidden} 个登记读不出来，请用户在界面里查看"));
+    }
+    text
 }
 
 fn broken_projects_json(broken: &[BrokenProject]) -> Value {

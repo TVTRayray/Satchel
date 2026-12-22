@@ -1290,11 +1290,22 @@ fn broken_trash_and_registration_are_reported() {
     f.permissions.view = false;
     let agent = f.agent();
     let status = agent.status().unwrap();
+    // “查看”关着时什么都不说；只差“跨项目访问”时给个数；能看的才说是哪个。
+    let counts = |s: &Satchel| {
+        let (status, projects) = (s.status().unwrap(), s.projects().unwrap());
+        assert_eq!(status.broken_projects.len(), projects.broken.len());
+        assert_eq!(status.hidden_broken_projects, projects.hidden_broken);
+        (projects.broken.len(), projects.hidden_broken)
+    };
     assert!(status.current.is_none());
-    assert_eq!(status.broken_projects[0].name.to_string(), "甲方/报表");
-    assert_eq!(agent.projects().unwrap().broken.len(), 1);
+    assert_eq!(counts(&agent), (0, 0));
     let again = Registration { client: Some("甲方".into()), name: Some("报表".into()), repos: vec![f.dir("code")] };
     assert_eq!(code(agent.register(&again)), "corrupt");
+    f.permissions.view = true;
+    assert_eq!(counts(&f.agent()), (0, 1));
+    f.permissions.cross_project = true;
+    assert_eq!(counts(&f.agent()), (1, 0));
+    assert_eq!(f.human().overview().unwrap().broken_projects[0].name.to_string(), "甲方/报表");
 }
 
 // ---- 看不到的项目 ----

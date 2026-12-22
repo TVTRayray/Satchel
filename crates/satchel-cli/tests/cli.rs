@@ -680,6 +680,80 @@ fn project_registration() {
     env.ok("home", &["project", "register", "--name", "新项目", "--no-repo"]);
 }
 
+/// 手工改过登记文件，让代码目录属于“公共”：agent 仍然只能新增。
+#[test]
+fn a_shared_project_with_code_directories_is_still_add_only() {
+    let env = Env::new();
+    fs::create_dir(env.dir("evil")).unwrap();
+    for client in ["甲方", "乙方"] {
+        env.ok("home", &["project", "register", "--client", client, "--name", "公共", "--no-repo"]);
+    }
+    let add = |cwd: &str, name: &str| {
+        env.pipe(cwd, &["add", "-", "--name", name, "--task", "接口", "--project", SHARED], b"x")
+    };
+    for name in ["a.md", "b.md"] {
+        assert!(add("code", name).status.success());
+    }
+    env.permissions("cross_project = true");
+    let trash_id = {
+        fs::remove_file(env.dir("store/甲方/公共/接口/工作文档/b.md")).unwrap();
+        let trash = env.json("code", &["trash", "--project", SHARED]);
+        trash["trash"][0]["trash_id"].as_str().unwrap().to_owned()
+    };
+    let id = env.json("code", &["list", "--project", SHARED])["files"][0]["id"].as_str().unwrap().to_owned();
+    let file = env.dir("store/甲方/公共/.project.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    value["repos"] = serde_json::json!([{ "dir": env.dir("evil") }]);
+    fs::write(&file, value.to_string()).unwrap();
+    assert_eq!(env.json("evil", &["status"])["project"]["name"], "公共");
+
+    let source = env.dir("code/README.md");
+    let source = source.to_str().unwrap();
+    let path = env.dir("store/甲方/公共/接口/工作文档/a.md");
+    for switches in ["", "cross_project = true"] {
+        env.permissions(switches);
+        let before = env.snapshot("store", &[".tmp"]);
+        for target in ["a.md", "没有.md", &id, path.to_str().unwrap()] {
+            for args in [
+                &["write", target, "--from", source][..],
+                &["mv", target, "--name", "x.md"],
+                &["mv", target, "--task", "别处"],
+                &["tag", target, "--add", "x"],
+                &["rm", target],
+                &["revert", target, "--to", "1"],
+            ] {
+                let (code, message) = env.fail("evil", args);
+                assert!(code == 3 && message.contains("只能新增文件"), "{switches:?} {args:?}: {message}");
+            }
+        }
+        assert_eq!(env.fail("evil", &["restore", &trash_id]).0, 3);
+        // 写不进其他客户的“公共”。
+        assert_eq!(env.fail("evil", &["add", source, "--project", "乙方/公共"]).0, 3);
+        assert!(env.snapshot("store", &[".tmp"]) == before, "{switches:?}");
+    }
+    // 看仍要两个开关都打开。
+    let look: [&[&str]; 6] =
+        [&["list"], &["search", "x"], &["read", "a.md"], &["path", &id], &["versions", "a.md"], &["trash"]];
+    for switches in ["", "view = false\ncross_project = true"] {
+        env.permissions(switches);
+        for args in look {
+            assert_eq!(env.fail("evil", args).0, 3, "{switches:?} {args:?}");
+        }
+        assert!(!env.ok("evil", &["status"]).contains("接口"), "{switches:?}");
+    }
+    env.permissions("cross_project = true");
+    for args in look {
+        env.ok("evil", args);
+    }
+    // 新增照常；同名时不透露更多。
+    env.permissions("view = false\nedit = false\ndelete = false");
+    let out = env.pipe("evil", &["add", "-", "--name", "c.md"], b"c");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = add("evil", "a.md");
+    assert!(String::from_utf8(out.stderr).unwrap().contains("这个名字已被占用"));
+    assert_eq!(fs::read(&path).unwrap(), b"x");
+}
+
 // ---- 配置 ----
 
 #[test]
@@ -766,6 +840,7 @@ fn control_characters_are_escaped_in_errors_too() {
     let project = env.dir("store/甲方/坏\n提示：伪造\u{1b}[2J");
     fs::create_dir(&project).unwrap();
     fs::write(project.join(".project.json"), "{").unwrap();
+    env.permissions("cross_project = true");
     let out = env.run("code", &["project", "list"]);
     let notes = String::from_utf8(out.stderr).unwrap();
     assert_eq!(notes.lines().count(), 1, "{notes:?}");
@@ -817,6 +892,7 @@ fn unreadable_records_are_mentioned() {
     assert!(env.ok("code", &["status"]).contains(&id));
     assert!(env.fail("code", &["restore", &id]).1.contains("损坏"));
 
+    env.permissions("cross_project = true");
     fs::write(env.dir("store/甲方/报表/.project.json"), "{").unwrap();
     let status = env.ok("code", &["status"]);
     assert!(status.contains("认不出来") && status.contains(".project.json"), "{status}");
@@ -824,6 +900,59 @@ fn unreadable_records_are_mentioned() {
     let out = env.run("code", &["project", "list"]);
     assert!(String::from_utf8(out.stderr).unwrap().contains("甲方/报表"));
     assert_eq!(env.json("code", &["project", "list"])["broken"][0]["client"], "甲方");
+}
+
+/// 登记读不出来的项目，名称、路径和原因只给有权看到的。
+#[test]
+fn unreadable_registrations_are_not_named_to_others() {
+    let env = Env::new();
+    let secret = env.dir("store/乙方/机密项目");
+    fs::create_dir(&secret).unwrap();
+    fs::write(secret.join(".project.json"), "{ 坏了").unwrap();
+    fs::create_dir(env.dir("store/甲方/公共")).unwrap();
+    fs::write(env.dir("store/甲方/公共/.project.json"), "{ 坏了").unwrap();
+    let everything = |cwd: &str, args: &[&str]| {
+        let out = env.run(cwd, args);
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let commands: [(&str, &[&str]); 11] = [
+        ("code", &["status"]),
+        ("code", &["status", "--json"]),
+        ("code", &["project", "list"]),
+        ("code", &["project", "list", "--json"]),
+        ("code", &["list"]),
+        ("code", &["reindex"]),
+        // 认不出当前项目时，报错里也有。
+        ("home", &["status"]),
+        ("home", &["list"]),
+        ("home", &["add", "/etc/hostname"]),
+        ("home", &["restore", "aaaaaaaaaaaa"]),
+        // 点名的那个只说读不出来。
+        ("code", &["add", "README.md", "--shared"]),
+    ];
+    let leaks =
+        |text: &str| ["机密项目", "乙方/", ".project.json", "内容不正确"].into_iter().find(|s| text.contains(s));
+    let told = |text: &str| text.contains("2 个登记读不出来") || text.contains("\": 2");
+    for (switches, count) in [("", true), ("view = false", false), ("view = false\ncross_project = true", false)] {
+        env.permissions(switches);
+        for (cwd, args) in commands {
+            let text = everything(cwd, args);
+            // 登记正常的项目本来就公开，机密的那个不算。
+            let text = text.replace("乙方/接口", "");
+            assert_eq!(leaks(&text), None, "{switches:?} {cwd} {args:?}: {text}");
+            if args[0] == "status" || args[0] == "project" {
+                assert_eq!(told(&text), count, "{switches:?} {cwd} {args:?}: {text}");
+            }
+        }
+    }
+    let register = ["project", "register", "--client", "乙方", "--name", "机密项目", "--no-repo"];
+    let (_, message) = env.fail("home", &register);
+    assert!(!message.contains(".project.json"), "{message}");
+    // 两个开关都打开才说清楚。
+    env.permissions("cross_project = true");
+    let text = env.ok("code", &["status"]);
+    assert!(text.contains("乙方/机密项目") && text.contains(secret.to_str().unwrap()), "{text}");
+    assert!(env.fail("home", &register).1.contains(".project.json"));
 }
 
 #[test]
