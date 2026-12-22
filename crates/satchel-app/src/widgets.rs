@@ -4,7 +4,7 @@ use crate::theme::{bold, colors};
 use gpui_kit::{
     AnyElement, App, BoxShadow, ElementId, FontWeight, HighlightStyle, IntoElement, SharedString, Styled, StyledText,
     component::{
-        Disableable as _, Icon, Selectable as _,
+        Icon, Selectable as _,
         button::{Button, ButtonVariants as _},
     },
     div,
@@ -49,12 +49,13 @@ pub fn tool(id: impl Into<ElementId>, label: impl Into<SharedString>, on: Option
         .font_weight(if pressed { bold() } else { FontWeight::NORMAL })
 }
 
-pub fn disabled(button: Button, disabled: bool) -> Button {
-    button.disabled(disabled)
-}
-
 /// 标签页的一个标签。调用者自己加点击。
-pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, cx: &App) -> gpui_kit::Stateful<gpui_kit::Div> {
+pub fn tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let c = colors(cx);
     let label = label.into();
     let frame = focus_frame(cx);
@@ -154,9 +155,9 @@ mod tests {
     fn marks_follow_the_original_text() {
         let terms = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(term_ranges("Report 日报 report", &terms(&["REPORT", "日报"])), [0..6, 7..13, 14..20]);
-        assert_eq!(term_ranges("abcd", &terms(&["abc", "bcd"])), [0..4]);
+        assert!(term_ranges("abcd", &terms(&["abc", "bcd"])).into_iter().eq([(0..4)]));
         // İ 的小写有两个字符。
-        assert_eq!(term_ranges("İx", &terms(&["x"])), [2..3]);
+        assert!(term_ranges("İx", &terms(&["x"])).into_iter().eq([(2..3)]));
         assert!(term_ranges("abc", &terms(&[""])).is_empty());
     }
 }

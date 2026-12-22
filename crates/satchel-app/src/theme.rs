@@ -36,6 +36,8 @@ pub struct Colors {
     pub selected: Hsla,
     /// 命中文字的底色。
     pub mark: Hsla,
+    /// 查找时当前这一处的底色。
+    pub current_mark: Hsla,
 }
 
 impl Global for Colors {}
@@ -59,6 +61,7 @@ impl Colors {
             hover: ink_at(4.),
             selected: ink_at(8.5),
             mark: mix(accent, paper, 0.24).into(),
+            current_mark: mix(accent, paper, 0.6).into(),
         }
     }
 }

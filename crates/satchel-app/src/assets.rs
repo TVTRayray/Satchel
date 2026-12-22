@@ -8,9 +8,10 @@ use std::borrow::Cow;
 
 use crate::kind::Kind;
 
-gpui_kit::assets::icon_assets!(Icons, [
-    Bell, Database, FileCode, FileSymlink, FileText, Folder, Image, Menu, RefreshCw, Search, SquareTerminal, Table,
-]);
+gpui_kit::assets::icon_assets!(
+    Icons,
+    [Bell, Database, FileCode, FileSymlink, FileText, Folder, Image, Menu, RefreshCw, Search, SquareTerminal, Table,]
+);
 
 pub struct AppAssets;
 
@@ -55,7 +56,6 @@ pub fn file_icon(name: &str) -> IconName {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::assets::IconNamed as _;
 
     /// 漏打包时图标会悄悄不显示。
     #[test]

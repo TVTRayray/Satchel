@@ -1,0 +1,1068 @@
+//! 右侧详情：预览、文件内查找、信息和外部打开。
+
+use crate::{
+    actions::*,
+    assets::file_icon,
+    find,
+    kind::{Kind, Opener},
+    load::{self, Content, ENCODINGS, Options, SMALL_TEXT, TextDoc},
+    picture::{Picture, Zoom},
+    store::Store,
+    table_view::Sheet,
+    theme::{bold, colors, note},
+    trace,
+    widgets::{Probe as _, blank, button, focus_frame, tab, tool},
+};
+use gpui_kit::{
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable as _,
+    ImageSource, KeyContext, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollEvent,
+    SharedString, SharedUri, Subscription, Task, Window, canvas,
+    component::{
+        Icon, Sizable as _, Theme,
+        highlighter::HighlightTheme,
+        input::{Editor, EditorState, Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+        scroll::ScrollableElement as _,
+        table::{DataTable, TableState},
+        text::{RangeHighlight, TextView, TextViewState, TextViewStyle},
+    },
+    div,
+    prelude::*,
+    px, relative, rems,
+};
+use satchel_core::FileInfo;
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, path::Path, rc::Rc, sync::Arc, time::Duration};
+
+/// 方向键一次滚动多少。
+const LINE: Pixels = px(40.);
+/// 正文超过这个大小时，打开自动换行要排好几秒，先告诉用户。
+const SLOW_WRAP: usize = 1024 * 1024;
+
+pub enum PreviewEvent {
+    /// 窄窗口里返回列表。
+    Back,
+}
+
+enum View {
+    Loading,
+    Text(Entity<EditorState>),
+    Markdown(MarkdownView),
+    Table(Entity<TableState<Sheet>>),
+    Picture(Rc<RefCell<Picture>>),
+    Unavailable(String),
+    Failed(String),
+}
+
+struct MarkdownView {
+    state: Entity<TextViewState>,
+    text: Arc<str>,
+    /// 内容更新后，等解析完再回到原来的位置。
+    restore: Option<ListOffset>,
+    _parsed: Subscription,
+}
+
+/// 查找结果。文本由编辑器自己记着。
+#[derive(Default)]
+enum Found {
+    #[default]
+    Nothing,
+    Ranges(Vec<Range<usize>>),
+    Cells(Vec<u32>),
+}
+
+pub struct Preview {
+    store: Store,
+    file: Option<FileInfo>,
+    open_with: BTreeMap<String, String>,
+    options: Options,
+    /// 用户手动选的；没选过时按大小决定。
+    wrap: Option<bool>,
+    wrapping: bool,
+    show_info: bool,
+    copied: bool,
+    view: View,
+    encoding: &'static str,
+    text_len: usize,
+    notes: Vec<String>,
+    /// 外部打开失败等，显示到换文件为止。
+    problem: Option<String>,
+    /// 换文件、换编码都加一，旧的读取结果据此丢弃。
+    generation: u64,
+    finding: bool,
+    query: Entity<InputState>,
+    found: Found,
+    current: usize,
+    /// 窄窗口里只显示详情，要有“返回”。
+    pub alone: bool,
+    body: FocusHandle,
+    drag: Option<Point<Pixels>>,
+    _load: Task<()>,
+    _find: Task<()>,
+    _query: Subscription,
+}
+
+impl EventEmitter<PreviewEvent> for Preview {}
+
+impl Preview {
+    pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Preview {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("在文件里查找"));
+        let on_query = cx.subscribe_in(&query, window, |this, _, event, _, cx| match event {
+            InputEvent::Change => this.search(true, cx),
+            InputEvent::PressEnter { shift, .. } => this.step(!shift, cx),
+            _ => {}
+        });
+        Preview {
+            store,
+            file: None,
+            open_with: BTreeMap::new(),
+            options: Options::default(),
+            wrap: None,
+            wrapping: false,
+            show_info: false,
+            copied: false,
+            view: View::Loading,
+            encoding: "",
+            text_len: 0,
+            notes: Vec::new(),
+            problem: None,
+            generation: 0,
+            finding: false,
+            query,
+            found: Found::Nothing,
+            current: 0,
+            alone: false,
+            body: cx.focus_handle().tab_stop(true),
+            drag: None,
+            _load: Task::ready(()),
+            _find: Task::ready(()),
+            _query: on_query,
+        }
+    }
+
+    pub fn set_openers(&mut self, open_with: BTreeMap<String, String>, cx: &mut Context<Self>) {
+        if self.open_with != open_with {
+            self.open_with = open_with;
+            cx.notify();
+        }
+    }
+
+    pub fn file(&self) -> Option<&FileInfo> {
+        self.file.as_ref()
+    }
+
+    /// 显示一个文件。还是同一个文件时，只在内容或位置变了才重新读，并保留滚动位置。
+    pub fn show(&mut self, file: Option<FileInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        let same = match (&self.file, &file) {
+            (Some(old), Some(new)) => old.id == new.id,
+            (None, None) => return,
+            _ => false,
+        };
+        let changed = match (&self.file, &file) {
+            (Some(old), Some(new)) => old.revision != new.revision || old.path != new.path || old.name != new.name,
+            _ => true,
+        };
+        self.file = file;
+        cx.notify();
+        if same {
+            if changed || matches!(self.view, View::Failed(_)) {
+                self.load(true, window, cx);
+            }
+            return;
+        }
+        // 旧内容必须立刻撤下，不能等新内容读完。
+        let hurried = matches!(self.view, View::Loading) && self.file.is_some();
+        self.clear(window);
+        self.options = Options::default();
+        self.wrap = None;
+        self.problem = None;
+        self.copied = false;
+        self.show_info = false;
+        if self.file.is_some() {
+            self.load_after(if hurried { Duration::from_millis(80) } else { Duration::ZERO }, false, window, cx);
+        }
+    }
+
+    /// 从搜索结果打开：在文件里接着找这个词。
+    pub fn find_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.finding = true;
+        let text = text.to_owned();
+        self.query.update(cx, |q, cx| q.set_value(text, window, cx));
+        self.search(true, cx);
+        cx.notify();
+    }
+
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.finding {
+            return false;
+        }
+        self.finding = false;
+        self.found = Found::Nothing;
+        self._find = Task::ready(());
+        match &self.view {
+            View::Text(editor) => editor.update(cx, |e, cx| e.close_search(cx)),
+            View::Markdown(md) => md.state.update(cx, |s, cx| s.clear_range_highlights(cx)),
+            View::Table(table) => table.update(cx, |t, cx| {
+                (t.delegate_mut().query, t.delegate_mut().current) = (String::new(), None);
+                cx.notify();
+            }),
+            _ => {}
+        }
+        self.focus_body(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub fn focus_body(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.view {
+            View::Text(editor) if !self.show_info => editor.update(cx, |e, cx| e.focus(window, cx)),
+            View::Table(table) if !self.show_info => window.focus(&table.focus_handle(cx), cx),
+            _ => window.focus(&self.body, cx),
+        }
+    }
+
+    pub fn open_external(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = &self.file {
+            self.problem = Opener::of(&file.name, &self.open_with).run(&file.path).err();
+            cx.notify();
+        }
+    }
+
+    // ---- 载入 ----
+
+    /// 撤下现在的内容。图片要从显存移除。
+    fn clear(&mut self, window: &mut Window) {
+        if let View::Picture(picture) = &self.view {
+            picture.borrow_mut().release(window);
+        }
+        self.view = View::Loading;
+        self.found = Found::Nothing;
+        self.current = 0;
+        self.notes.clear();
+        self.encoding = "";
+        self.text_len = 0;
+        self.drag = None;
+        self.generation += 1;
+        self._load = Task::ready(());
+        self._find = Task::ready(());
+    }
+
+    fn load(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_after(Duration::ZERO, keep, window, cx);
+    }
+
+    /// `keep` 表示还是这个文件：读完之前继续显示现在的内容，读完后回到原来的位置。
+    ///
+    /// 按住方向键连续切换时先等一下再读，免得每个经过的大文件都读一遍。
+    fn load_after(&mut self, wait: Duration, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        self.generation += 1;
+        let generation = self.generation;
+        let (store, options) = (self.store.clone(), self.options.clone());
+        trace::started(&file.name);
+        self._load = cx.spawn_in(window, async move |this, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let work = async move { store.open_file(&file).and_then(|opened| load::load(&file, opened, &options)) };
+            let result = cx.background_executor().spawn(work).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                // 任务被替换时通常已经取消，这里再核对一次。
+                if this.generation == generation {
+                    this.loaded(result, keep, window, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn loaded(&mut self, result: Result<Content, String>, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let old = std::mem::replace(&mut self.view, View::Loading);
+        self.view = match (result, old) {
+            (Err(e), old) => {
+                self.release(old, window);
+                View::Failed(e)
+            }
+            (Ok(content), old) => self.build(content, old, keep, window, cx),
+        };
+        self.generation = generation;
+        trace::ready(&self.notes);
+        // Markdown 要等解析完才能查找。
+        if self.finding && !matches!(self.view, View::Markdown(_)) {
+            self.search(!keep, cx);
+        }
+        cx.notify();
+    }
+
+    fn release(&self, view: View, window: &mut Window) {
+        if let View::Picture(picture) = view {
+            picture.borrow_mut().release(window);
+        }
+    }
+
+    fn build(&mut self, content: Content, old: View, keep: bool, window: &mut Window, cx: &mut Context<Self>) -> View {
+        self.notes.clear();
+        self.encoding = "";
+        self.text_len = 0;
+        match content {
+            Content::Text(doc) => {
+                let offset = match &old {
+                    View::Text(editor) if keep => Some(editor.read(cx).scroll_offset()),
+                    _ => None,
+                };
+                self.release(old, window);
+                self.describe(&doc);
+                let wrap = self.wraps();
+                let whole = doc.omitted == 0;
+                let editor = cx.new(|cx| {
+                    let mut state = EditorState::new(window, cx)
+                        .language(doc.language)
+                        // 只读了首尾时，后半部分的行号是错的。
+                        .line_number(whole)
+                        .soft_wrap(wrap)
+                        .searchable(false)
+                        .replaceable(false);
+                    state.set_value(doc.text, window, cx);
+                    if let Some(offset) = offset {
+                        state.set_scroll_offset(offset, cx);
+                    }
+                    state
+                });
+                View::Text(editor)
+            }
+            Content::Markdown(doc) => {
+                self.describe(&doc);
+                let text: Arc<str> = doc.text.into();
+                let (state, restore) = match old {
+                    View::Markdown(old) if keep => {
+                        let top = old.state.read(cx).list_state().logical_scroll_top();
+                        old.state.update(cx, |s, cx| s.set_text(&text, cx));
+                        (old.state, Some(top))
+                    }
+                    old => {
+                        self.release(old, window);
+                        let new =
+                            |cx: &mut Context<_>| TextViewState::markdown(&text, cx).scrollable(true).selectable(true);
+                        (cx.new(new), None)
+                    }
+                };
+                let _parsed = cx.observe(&state, Self::markdown_changed);
+                View::Markdown(MarkdownView { state, text, restore, _parsed })
+            }
+            Content::Table(data) => {
+                self.encoding = data.encoding;
+                self.notes.extend(load::lossy_note(data.lossy, data.encoding));
+                let data = Arc::new(data);
+                match old {
+                    View::Table(table) if keep => {
+                        table.update(cx, |t, cx| {
+                            *t.delegate_mut() = Sheet::new(data);
+                            t.refresh(cx);
+                            cx.notify();
+                        });
+                        View::Table(table)
+                    }
+                    old => {
+                        self.release(old, window);
+                        View::Table(
+                            cx.new(|cx| {
+                                TableState::new(Sheet::new(data), window, cx).col_movable(false).sortable(false)
+                            }),
+                        )
+                    }
+                }
+            }
+            Content::Picture(mut picture) => {
+                if let (View::Picture(old), true) = (&old, keep) {
+                    picture.adopt(&old.borrow());
+                }
+                self.release(old, window);
+                View::Picture(Rc::new(RefCell::new(picture)))
+            }
+            Content::Unavailable(reason) => {
+                self.release(old, window);
+                View::Unavailable(reason)
+            }
+        }
+    }
+
+    fn describe(&mut self, doc: &TextDoc) {
+        self.encoding = doc.encoding;
+        self.text_len = doc.text.len();
+        self.notes = doc.notes();
+    }
+
+    fn wraps(&self) -> bool {
+        self.wrap.unwrap_or(self.text_len <= SMALL_TEXT)
+    }
+
+    fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.wraps();
+        self.wrap = Some(on);
+        let View::Text(editor) = &self.view else { return };
+        let editor = editor.clone();
+        if on && self.text_len > SLOW_WRAP {
+            // 排版只能在界面线程做；先把说明画出来再开始。
+            self.wrapping = true;
+            cx.on_next_frame(window, move |_, window, cx| {
+                cx.on_next_frame(window, move |this, window, cx| {
+                    editor.update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
+                    this.wrapping = false;
+                    cx.notify();
+                });
+            });
+        } else {
+            editor.update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn set_encoding(&mut self, encoding: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.options.encoding = encoding;
+        self.load(true, window, cx);
+    }
+
+    fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.options.source = !self.options.source;
+        self.load(false, window, cx);
+    }
+
+    fn markdown_changed(&mut self, _: Entity<TextViewState>, cx: &mut Context<Self>) {
+        let View::Markdown(md) = &mut self.view else { return };
+        // 解析在后台进行，落地的可能还是上一份。
+        if md.state.read(cx).rendered_text().source() != &*md.text {
+            return;
+        }
+        if let Some(top) = md.restore.take() {
+            md.state.read(cx).list_state().scroll_to(top);
+        }
+        // 高亮跟着文字走，但新内容里的匹配要重新算。
+        let stale = match &self.found {
+            Found::Ranges(ranges) => ranges.iter().any(|r| r.end > md.state.read(cx).rendered_text().len()),
+            _ => true,
+        };
+        if self.finding && stale {
+            self.search(false, cx);
+        }
+    }
+
+    // ---- 查找 ----
+
+    fn searchable(&self) -> bool {
+        !self.show_info && matches!(self.view, View::Text(_) | View::Markdown(_) | View::Table(_) | View::Loading)
+    }
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.is_none() || !self.searchable() {
+            return;
+        }
+        self.finding = true;
+        self.query.update(cx, |q, cx| {
+            q.focus(window, cx);
+            q.select_all(window, cx);
+        });
+        self.search(true, cx);
+        cx.notify();
+    }
+
+    /// 重新查找。`reveal` 表示滚动到当前这一处。
+    fn search(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        if !self.finding {
+            return;
+        }
+        let query = self.query.read(cx).value();
+        self._find = Task::ready(());
+        self.current = 0;
+        match &self.view {
+            View::Text(editor) => editor.update(cx, |e, cx| {
+                // 只有 ASCII 不分大小写，与 `find::matches` 一致。
+                e.set_search_query(query.to_string(), true, cx);
+                if reveal {
+                    // 没有“滚动到当前处”的接口，走一步再退回来。
+                    e.next_search_match(cx);
+                    e.previous_search_match(cx);
+                }
+            }),
+            View::Markdown(md) => {
+                let rendered = md.state.read(cx).rendered_text();
+                let found = find::matches(rendered.as_str().as_bytes(), query.as_bytes());
+                self.found = Found::Ranges(found.map(|at| at..at + query.len()).collect());
+                self.mark_current(reveal, cx);
+            }
+            View::Table(table) => {
+                let data = table.read(cx).delegate().data.clone();
+                let query = query.to_string();
+                self.found = Found::Nothing;
+                self._find = cx.spawn(async move |this, cx| {
+                    let text = query.clone();
+                    let search = async move { data.find(&text) };
+                    let cells = cx.background_executor().spawn(search).await;
+                    _ = this.update(cx, |this, cx| {
+                        this.found = Found::Cells(cells);
+                        if let View::Table(table) = &this.view {
+                            table.update(cx, |t, _| t.delegate_mut().query = query);
+                        }
+                        this.mark_current(reveal, cx);
+                    });
+                });
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn mark_current(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let c = colors(cx);
+        match (&self.view, &self.found) {
+            (View::Markdown(md), Found::Ranges(ranges)) => {
+                let current = self.current;
+                let highlights = ranges
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| RangeHighlight::new(r.clone(), if i == current { c.current_mark } else { c.mark }));
+                let highlights: Vec<_> = highlights.collect();
+                let target = ranges.get(current).filter(|_| reveal).cloned();
+                md.state.update(cx, |state, cx| {
+                    // 内容刚好又变了时会被拒绝，解析完还会再来一次。
+                    _ = state.set_range_highlights(highlights, cx);
+                    if let Some(target) = target {
+                        _ = state.reveal_range(target, cx);
+                    }
+                });
+            }
+            (View::Table(table), Found::Cells(cells)) => {
+                let at = cells.get(self.current).copied();
+                table.update(cx, |t, cx| {
+                    let cell = at.map(|at| t.delegate().data.locate(at));
+                    t.delegate_mut().current = cell;
+                    if let Some(cell) = cell.filter(|_| reveal) {
+                        // 表头总在最上面，不用滚动。
+                        if cell.row > 0 {
+                            t.scroll_to_row(cell.row - 1, cx);
+                        }
+                        t.scroll_to_col(cell.column + 1, cx);
+                    }
+                    cx.notify();
+                });
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.finding {
+            return;
+        }
+        let total = self.counts(cx).1;
+        if let View::Text(editor) = &self.view {
+            editor.update(cx, |e, cx| if forward { e.next_search_match(cx) } else { e.previous_search_match(cx) });
+        } else if total > 0 {
+            self.current = (self.current + if forward { 1 } else { total - 1 }) % total;
+            self.mark_current(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// 当前第几处（从 1 起）和总数。
+    fn counts(&self, cx: &App) -> (usize, usize) {
+        let total = match (&self.view, &self.found) {
+            (View::Text(editor), _) => {
+                let matcher = &editor.read(cx).search_session().matcher;
+                let total = matcher.len();
+                return (if total == 0 { 0 } else { matcher.current_match_index() + 1 }, total);
+            }
+            (_, Found::Ranges(r)) => r.len(),
+            (_, Found::Cells(c)) => c.len(),
+            _ => 0,
+        };
+        (if total == 0 { 0 } else { self.current + 1 }, total)
+    }
+
+    // ---- 键盘滚动 ----
+
+    fn scroll(&mut self, by: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.view {
+            View::Markdown(md) => {
+                md.state.read(cx).list_state().scroll_by(by);
+                md.state.update(cx, |_, cx| cx.notify());
+            }
+            View::Picture(p) => p.borrow_mut().pan(Point { x: px(0.), y: -by }, window.scale_factor()),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn scroll_sideways(&mut self, by: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if let View::Picture(p) = &self.view {
+            p.borrow_mut().pan(Point { x: -by, y: px(0.) }, window.scale_factor());
+            cx.notify();
+        }
+    }
+
+    fn page(&self, cx: &App) -> Pixels {
+        match &self.view {
+            View::Markdown(md) => md.state.read(cx).bounds().size.height * 0.9,
+            View::Picture(p) => p.borrow().page(),
+            _ => px(0.),
+        }
+    }
+
+    // ---- 绘制 ----
+
+    fn header(&self, file: &FileInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let opener = Opener::of(&file.name, &self.open_with);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .when(self.alone, |d| {
+                d.child(button("back", "返回").on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Back))))
+            })
+            .child(
+                div()
+                    .id("file-title")
+                    .test_support()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .text_size(px(18.))
+                    .font_weight(bold())
+                    .child(SharedString::from(file.name.clone())),
+            )
+            .child(
+                button("open-external", opener.label())
+                    .tooltip("Ctrl+O")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
+            )
+    }
+
+    fn tabs(&self, file: &FileInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let kind = Kind::of(&file.name);
+        let shown = !self.show_info;
+        let text = shown && matches!(self.view, View::Text(_));
+        // 太大的 Markdown 和 CSV 本来就只能看源码。
+        let both_ways = match kind {
+            Kind::Markdown => file.size <= SMALL_TEXT as u64,
+            Kind::Csv => file.size <= load::CSV_LIMIT,
+            _ => false,
+        };
+        let this = cx.entity().downgrade();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(18.))
+            .px(px(14.))
+            .border_b_1()
+            .border_color(colors(cx).line)
+            .child(
+                tab("tab-preview", "预览", shown, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_info = false;
+                        cx.notify();
+                    }))
+                    .test_support(),
+            )
+            .child(
+                tab("tab-info", "信息", !shown, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_info = true;
+                        cx.notify();
+                    }))
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .ml_auto()
+                    .gap(px(4.))
+                    .when(shown && !self.encoding.is_empty(), |d| {
+                        let chosen = self.options.encoding;
+                        d.child(
+                            tool("encoding", self.encoding, None)
+                                .tooltip("文字编码")
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let choices = std::iter::once(None).chain(ENCODINGS.map(Some));
+                                    choices.fold(menu, |menu, encoding| {
+                                        let this = this.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(encoding.unwrap_or("自动识别"))
+                                                .checked(chosen == encoding)
+                                                .on_click(move |_, window, cx| {
+                                                    _ = this
+                                                        .update(cx, |this, cx| this.set_encoding(encoding, window, cx));
+                                                }),
+                                        )
+                                    })
+                                }),
+                        )
+                    })
+                    .when(shown && both_ways && !self.encoding.is_empty(), |d| {
+                        d.child(
+                            tool("source", "源码", Some(self.options.source))
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_source(window, cx))),
+                        )
+                    })
+                    .when(text, |d| {
+                        d.child(
+                            tool("wrap", "自动换行", Some(self.wraps()))
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx))),
+                        )
+                    })
+                    .when(self.searchable(), |d| {
+                        d.child(tool("find", "查找", Some(self.finding)).tooltip("Ctrl+F").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                if !this.close_find(window, cx) {
+                                    this.open_find(window, cx);
+                                }
+                            },
+                        )))
+                    }),
+            )
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let (at, total) = self.counts(cx);
+        let empty = self.query.read(cx).value().is_empty();
+        let count = if total == 0 && !empty { "没有找到".to_owned() } else { format!("{at} / {total}") };
+        div()
+            .key_context("FindBar")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(c.line)
+            .bg(c.band)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .max_w(px(300.))
+                    .child(Input::new(&self.query).id("find-input").aria_label("在文件里查找").h(px(32.)).bg(c.field)),
+            )
+            .child(
+                note(cx)
+                    .id("find-count")
+                    .role(Role::Status)
+                    .aria_label(count.clone())
+                    .test_support()
+                    .whitespace_nowrap()
+                    .child(count),
+            )
+            .child(button("find-previous", "上一处").on_click(cx.listener(|this, _, _, cx| this.step(false, cx))))
+            .child(button("find-next", "下一处").on_click(cx.listener(|this, _, _, cx| this.step(true, cx))))
+            .child(button("find-close", "关闭").on_click(cx.listener(|this, _, window, cx| {
+                this.close_find(window, cx);
+            })))
+    }
+
+    fn strip(&self, cx: &App) -> Option<impl IntoElement> {
+        let c = colors(cx);
+        let wrapping = self.wrapping.then(|| "内容较大，正在排版，界面会停顿几秒……".to_owned());
+        let notes: Vec<String> = self.notes.iter().cloned().chain(wrapping).collect();
+        if notes.is_empty() && self.problem.is_none() {
+            return None;
+        }
+        let problem = self.problem.clone().map(|p| div().text_color(c.danger).child(p));
+        Some(
+            div()
+                .id("notes")
+                .role(Role::Status)
+                .aria_label(self.problem.iter().chain(&notes).cloned().collect::<Vec<_>>().join("\n"))
+                .test_support()
+                .flex_none()
+                .px(px(14.))
+                .py(px(8.))
+                .text_size(px(14.))
+                .border_b_1()
+                .border_color(c.line)
+                .bg(c.band)
+                .children(problem)
+                .children(notes.into_iter().map(|n| div().child(n))),
+        )
+    }
+
+    fn content(&self, file: &FileInfo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match &self.view {
+            View::Loading => blank("正在读取……", "", cx).id("loading").test_support().into_any_element(),
+            View::Failed(e) => blank("没能读取这个文件", e.clone(), cx).id("failed").test_support().into_any_element(),
+            View::Unavailable(reason) => self.unavailable(file, reason, cx).into_any_element(),
+            View::Text(editor) => Editor::new(editor)
+                .h(relative(1.))
+                .bordered(false)
+                .readonly(true)
+                .aria_label(file.name.clone())
+                .into_any_element(),
+            View::Markdown(md) => self.markdown(&md.state, file, cx).into_any_element(),
+            View::Table(table) => {
+                DataTable::new(table).accessibility_label(file.name.clone()).bordered(false).small().into_any_element()
+            }
+            View::Picture(picture) => self.picture(picture, window, cx).into_any_element(),
+        }
+    }
+
+    fn markdown(&self, state: &Entity<TextViewState>, file: &FileInfo, cx: &App) -> impl IntoElement {
+        let c = colors(cx);
+        let folder = file.path.parent().map(Path::to_owned).unwrap_or_default();
+        let theme = Theme::global(cx);
+        let head = {
+            let mut s = gpui_kit::StyleRefinement::default();
+            s = s.bg(gpui_kit::transparent_black()).text_color(c.muted);
+            s
+        };
+        let style = TextViewStyle {
+            heading_base_font_size: px(15.),
+            highlight_theme: theme.highlight_theme.clone() as Arc<HighlightTheme>,
+            is_dark: c.dark,
+            ..TextViewStyle::default()
+        }
+        .paragraph_gap(rems(0.7))
+        .heading_font_size(|level, _| {
+            px(match level {
+                1 => 22.,
+                2 => 17.,
+                _ => 15.,
+            })
+        })
+        .table_head(head);
+        div().size_full().line_height(relative(1.5)).child(
+            TextView::new(state)
+                .size_full()
+                .scrollable(true)
+                .selectable(true)
+                .style(style)
+                .image_source(move |uri| image_source(&folder, uri))
+                .on_link_click(|url, _, _, cx| {
+                    // 文档可能来自别处，只放行网页和邮件链接。
+                    if ["http://", "https://", "mailto:"].iter().any(|s| url.starts_with(s)) {
+                        cx.open_url(url);
+                    }
+                })
+                .px(px(18.))
+                .py(px(16.)),
+        )
+    }
+
+    fn unavailable(&self, file: &FileInfo, reason: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let opener = Opener::of(&file.name, &self.open_with);
+        div()
+            .id("unavailable")
+            .test_support()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(12.))
+            .px(px(18.))
+            .py(px(32.))
+            .child(Icon::new(file_icon(&file.name)).size(px(44.)).text_color(colors(cx).muted))
+            .child(div().font_weight(bold()).child(SharedString::from(file.name.clone())))
+            .child(div().text_color(colors(cx).muted).child(format!(
+                "{reason}大小 {}，修改于 {}。",
+                load::size(file.size),
+                when(file.changed_at)
+            )))
+            .child(button("open-here", opener.label()).on_click(cx.listener(|this, _, _, cx| this.open_external(cx))))
+    }
+
+    fn picture(&self, picture: &Rc<RefCell<Picture>>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let factor = window.scale_factor();
+        let (zoom, size, percent) = {
+            let p = picture.borrow();
+            (p.zoom, format!("{} × {} 像素", p.width, p.height), p.percent(factor))
+        };
+        let choices = [("适合宽度", Zoom::FitWidth), ("100%", Zoom::Percent(100)), ("200%", Zoom::Percent(200))];
+        let buttons = choices.into_iter().enumerate().map(|(i, (label, choice))| {
+            let on = zoom == choice;
+            button(("zoom", i), label).toggled(on).when(on, |b| b.font_weight(bold()).border_color(c.ink)).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    if let View::Picture(p) = &this.view {
+                        p.borrow_mut().set_zoom(choice, window.scale_factor());
+                        cx.notify();
+                    }
+                }),
+            )
+        });
+        let paint = picture.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .children(buttons)
+                    .child(note(cx).child(format!("{size}，显示为 {percent}%"))),
+            )
+            .child(
+                div()
+                    .id("picture")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .mx(px(14.))
+                    .mb(px(14.))
+                    .overflow_hidden()
+                    .bg(c.band)
+                    .cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            this.drag = Some(e.position);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                        if let (Some(from), View::Picture(p)) = (this.drag, &this.view) {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                p.borrow_mut().pan(e.position - from, window.scale_factor());
+                                this.drag = Some(e.position);
+                            } else {
+                                this.drag = None;
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.drag = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
+                        if let View::Picture(p) = &this.view {
+                            p.borrow_mut().pan(e.delta.pixel_delta(LINE), window.scale_factor());
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        canvas(|_, _, _| (), move |bounds, _, window, _| paint.borrow_mut().paint(bounds, window))
+                            .size_full(),
+                    ),
+            )
+    }
+
+    fn info(&self, file: &FileInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let none = || "无".to_owned();
+        let rows = [
+            ("位置", format!("{} / {} / {}", file.client, file.project, file.task)),
+            ("路径", file.path.display().to_string()),
+            ("用途", file.usage.map_or_else(|| "没有放在四个用途目录里".into(), |u| u.to_string())),
+            ("标签", if file.tags.is_empty() { none() } else { file.tags.join("、") }),
+            ("来源", file.source.clone()),
+            ("存入时间", when(file.added_at)),
+            ("修改时间", format!("{}，{}", when(file.changed_at), file.changed_by)),
+            ("大小", load::size(file.size)),
+            ("旧版本", if file.keeps_versions { "修改时会保留" } else { "这类文件不保留" }.into()),
+        ];
+        div()
+            .id("info")
+            .test_support()
+            .size_full()
+            .overflow_y_scrollbar()
+            .px(px(18.))
+            .py(px(12.))
+            .children(rows.into_iter().map(|(label, value)| {
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .py(px(7.))
+                    .border_b_1()
+                    .border_color(c.line)
+                    .child(note(cx).w(px(64.)).flex_none().child(label))
+                    .child(div().flex_1().min_w_0().child(value))
+            }))
+            .child(div().flex().pt(px(12.)).child(
+                button("copy-path", if self.copied { "已复制" } else { "复制路径" }).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(file) = &this.file {
+                            cx.write_to_clipboard(ClipboardItem::new_string(file.path.display().to_string()));
+                            this.copied = true;
+                            cx.notify();
+                        }
+                    },
+                )),
+            ))
+    }
+}
+
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let base = div().size_full().flex().flex_col().overflow_hidden();
+        let Some(file) = self.file.clone() else {
+            let hint = "在中间一栏选一个文件，这里显示它的内容。";
+            return base.child(blank("没有选中文件", hint, cx).id("no-file").test_support()).into_any_element();
+        };
+        let mut context = KeyContext::default();
+        context.add("PreviewBody");
+        let frame = focus_frame(cx);
+        let body =
+            if self.show_info { self.info(&file, cx).into_any_element() } else { self.content(&file, window, cx) };
+        // 编辑器和表格自己接收焦点，其余的由外层接。
+        let own_focus = !self.show_info && matches!(self.view, View::Text(_) | View::Table(_));
+        base.child(self.header(&file, cx))
+            .child(self.tabs(&file, cx))
+            .when(self.finding && self.searchable(), |d| d.child(self.find_bar(cx)))
+            .children(if self.show_info { None } else { self.strip(cx) })
+            .child(
+                div()
+                    .id("preview-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .when(!own_focus, |d| {
+                        d.key_context(context)
+                            .track_focus(&self.body)
+                            .focus_visible(|s| s.shadow(frame))
+                            .on_action(cx.listener(|this, _: &Down, w, cx| this.scroll(LINE, w, cx)))
+                            .on_action(cx.listener(|this, _: &Up, w, cx| this.scroll(-LINE, w, cx)))
+                            .on_action(cx.listener(|this, _: &Left, w, cx| this.scroll_sideways(-LINE, w, cx)))
+                            .on_action(cx.listener(|this, _: &Right, w, cx| this.scroll_sideways(LINE, w, cx)))
+                            .on_action(cx.listener(|this, _: &PageDown, w, cx| {
+                                let page = this.page(cx);
+                                this.scroll(page, w, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PageUp, w, cx| {
+                                let page = this.page(cx);
+                                this.scroll(-page, w, cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &First, w, cx| this.scroll(px(-1e7), w, cx)))
+                            .on_action(cx.listener(|this, _: &Last, w, cx| this.scroll(px(1e7), w, cx)))
+                    })
+                    .child(body),
+            )
+            .child(trace::first_paint(matches!(self.view, View::Loading)))
+            .into_any_element()
+    }
+}
+
+/// 文档里的图片：相对路径按文档所在目录找，网络图片不下载。
+fn image_source(folder: &Path, uri: &SharedUri) -> ImageSource {
+    let uri: &str = uri.as_ref();
+    let remote = uri.contains("://") || uri.starts_with("data:");
+    let path = if remote { Path::new("").to_owned() } else { folder.join(uri) };
+    ImageSource::from(path)
+}
+
+/// 本地时间，精确到分。
+pub fn when(time: jiff::Timestamp) -> String {
+    time.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string()
+}

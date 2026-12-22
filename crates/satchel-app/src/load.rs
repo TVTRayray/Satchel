@@ -103,9 +103,9 @@ pub fn load(file: &FileInfo, opened: Opened, options: &Options) -> Result<Conten
     let kind = Kind::of(&file.name);
     match kind {
         Kind::External => Ok(Content::Unavailable("这种文件不在软件里预览。".into())),
-        Kind::Image => Picture::decode(opened.handle).map(Content::Picture).or_else(|reason| {
-            Ok(Content::Unavailable(format!("图片打不开：{reason}")))
-        }),
+        Kind::Image => Picture::decode(opened.handle)
+            .map(Content::Picture)
+            .or_else(|reason| Ok(Content::Unavailable(format!("图片打不开：{reason}")))),
         Kind::Csv if opened.size <= CSV_LIMIT && !options.source => load_table(file, opened, options),
         _ => {
             let Some(doc) = load_text(file, opened, options)? else {

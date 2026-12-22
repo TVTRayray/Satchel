@@ -1,0 +1,1175 @@
+//! 主窗口：顶栏搜索、左侧导航、中间列表、右侧详情、底栏。
+
+use crate::{
+    actions::*,
+    assets::file_icon,
+    listing::{Finder, Listing, NavItem, Period, Place, Query, nav_items},
+    preview::{Preview, PreviewEvent},
+    store::{Loaded, Problem, Store},
+    theme::{self, bold, colors, note},
+    trace,
+    widgets::{Probe as _, blank, button, focus_frame, icon, marked, tab, tool},
+};
+use gpui_kit::{
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Pixels, Role, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, Subscription, Task, Window,
+    assets::IconName,
+    component::{
+        Sizable as _, VirtualListScrollHandle,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+        scroll::ScrollableElement as _,
+        v_virtual_list,
+    },
+    div,
+    prelude::*,
+    px, size,
+};
+use satchel_core::{FileInfo, Overview, Usage, Warning, printable};
+use std::{
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+/// 收到变化后等一下，把连续的几次合成一次扫描。
+const SETTLE: Duration = Duration::from_millis(200);
+/// 不能监视目录时，隔多久扫描一次；存放目录不可用时，隔多久重试一次。
+const POLL: Duration = Duration::from_secs(3);
+/// 停止输入多久后开始搜索。
+const TYPING: Duration = Duration::from_millis(150);
+
+const NAV_WIDTH: Pixels = px(232.);
+/// 窗口窄到这个宽度，导航收成按钮。
+const MEDIUM: Pixels = px(940.);
+/// 再窄就只显示列表和详情中的一个。
+const NARROW: Pixels = px(680.);
+
+pub struct Shell {
+    store: Store,
+    changed: async_channel::Sender<()>,
+    overview: Option<Rc<Overview>>,
+    problem: Option<Problem>,
+    /// 一时的错误，例如正被占用；会自动再试。
+    trouble: Option<String>,
+    live: bool,
+
+    listing: Listing,
+    finder: Finder,
+    input: Entity<InputState>,
+    selected: Option<String>,
+    /// 刚才还选中、现在已经不在的文件。
+    gone: Option<String>,
+    preview: Entity<Preview>,
+
+    /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
+    once: Vec<Warning>,
+    /// 现在一直存在的情况，解决后自己消失。
+    lasting: Vec<Warning>,
+    /// 用户点过“知道了”的，不再主动显示。
+    seen: Vec<Warning>,
+    show_all_notices: bool,
+
+    nav: Vec<NavItem>,
+    nav_open: bool,
+    detail_open: bool,
+    nav_focus: FocusHandle,
+    list_focus: FocusHandle,
+    nav_scroll: ScrollHandle,
+    list_scroll: VirtualListScrollHandle,
+    _refresh: Task<()>,
+    _poll: Task<()>,
+    _search: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for Shell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.list_focus.clone()
+    }
+}
+
+impl Shell {
+    pub fn new(
+        store: Store,
+        changes: (async_channel::Sender<()>, async_channel::Receiver<()>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Shell {
+        let (changed, incoming) = changes;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名和正文"));
+        let preview = cx.new(|cx| Preview::new(store.clone(), window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                InputEvent::Change => this.typed(cx),
+                InputEvent::PressEnter { .. } => this.enter_list(window, cx),
+                _ => {}
+            }),
+            cx.subscribe_in(&preview, window, |this, _, event, window, cx| match event {
+                PreviewEvent::Back => {
+                    this.detail_open = false;
+                    window.focus(&this.list_focus, cx);
+                    cx.notify();
+                }
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| theme::follow_system(window, cx)),
+            // 切回窗口时补看一眼，网络盘等监视不到的变化也能赶上。
+            cx.observe_window_activation(window, |this, window, _| {
+                if window.is_window_active() {
+                    this.request_refresh();
+                }
+            }),
+        ];
+        let list_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&list_focus, cx);
+        Shell {
+            changed: changed.clone(),
+            overview: None,
+            problem: None,
+            trouble: None,
+            live: true,
+            listing: Listing::default(),
+            finder: Finder::default(),
+            input,
+            selected: None,
+            gone: None,
+            preview,
+            once: Vec::new(),
+            lasting: Vec::new(),
+            seen: Vec::new(),
+            show_all_notices: false,
+            nav: Vec::new(),
+            nav_open: false,
+            detail_open: false,
+            nav_focus: cx.focus_handle().tab_stop(true),
+            list_focus,
+            nav_scroll: ScrollHandle::new(),
+            list_scroll: VirtualListScrollHandle::new(),
+            _refresh: Self::keep_fresh(store.clone(), incoming, window, cx),
+            _poll: Self::poll(changed, window, cx),
+            _search: Task::ready(()),
+            _subscriptions: subscriptions,
+            store,
+        }
+    }
+
+    // ---- 刷新 ----
+
+    pub fn request_refresh(&self) {
+        _ = self.changed.try_send(());
+    }
+
+    /// 所有扫描都在这一个任务里依次进行：同一时间只有一次，来不及处理的变化合并成下一次。
+    fn keep_fresh(
+        store: Store,
+        incoming: async_channel::Receiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let started = Instant::now();
+                let store = store.clone();
+                let result = cx.background_executor().spawn(async move { store.load() }).await;
+                let took = started.elapsed();
+                trace::log(|| format!("扫描 {} ms", took.as_millis()));
+                if this.update_in(cx, |this, window, cx| this.loaded(result, window, cx)).is_err() {
+                    return;
+                }
+                // 文件不断变化时，扫描最多占四分之一的时间。
+                cx.background_executor().timer(took * 3).await;
+                if incoming.recv().await.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(SETTLE).await;
+                while incoming.try_recv().is_ok() {}
+            }
+        })
+    }
+
+    fn poll(changed: async_channel::Sender<()>, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let Ok(needed) =
+                    this.update(cx, |this, _| !this.live || this.problem.is_some() || this.trouble.is_some())
+                else {
+                    return;
+                };
+                if needed {
+                    _ = changed.try_send(());
+                }
+            }
+        })
+    }
+
+    fn loaded(&mut self, result: Result<Loaded, Problem>, window: &mut Window, cx: &mut Context<Self>) {
+        self.trouble = None;
+        match result {
+            Ok(loaded) => self.accept(loaded, window, cx),
+            // 已经有内容时，一时的错误不必把内容撤下。
+            Err(Problem::Busy(message)) => self.trouble = Some(message),
+            Err(problem) => {
+                // 目录都不可用了，继续显示旧内容会让人误以为还在。
+                self.problem = Some(problem);
+                self.overview = None;
+                self.nav.clear();
+                self.listing.clear();
+            }
+        }
+        cx.notify();
+    }
+
+    fn accept(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        let Loaded { overview, open_with, live } = loaded;
+        self.problem = None;
+        self.live = live;
+        self.collect_notices(&overview);
+        let overview = Rc::new(overview);
+        self.overview = Some(overview.clone());
+        self.listing.query.place.settle(&overview);
+        self.rebuild(cx);
+        self.preview.update(cx, |p, cx| p.set_openers(open_with, cx));
+
+        if let Some(id) = &self.selected {
+            // 按编号跟着走，改名和移动后仍是同一个文件。
+            let file = overview.files.iter().find(|f| &f.id == id).cloned();
+            if file.is_none() {
+                self.gone = self.preview.read(cx).file().map(|f| f.name.clone());
+                self.selected = None;
+            }
+            self.preview.update(cx, |p, cx| p.show(file, window, cx));
+        }
+        if self.finder.active() {
+            self.request_search(cx);
+        }
+    }
+
+    // ---- 提示 ----
+
+    fn collect_notices(&mut self, overview: &Overview) {
+        self.lasting = lasting_notices(overview);
+        // 情况解决、或磁盘上已经去掉之后，再次发生时要重新提示。
+        self.seen.retain(|w| self.lasting.contains(w) || overview.alerts.contains(w));
+        for alert in &overview.alerts {
+            if !self.once.contains(alert) && !self.seen.contains(alert) {
+                self.once.push(alert.clone());
+            }
+        }
+    }
+
+    /// 要主动显示的提示。
+    fn unseen(&self) -> Vec<Warning> {
+        let lasting = self.lasting.iter().filter(|w| w.urgent && !self.seen.contains(w));
+        self.once.iter().chain(lasting).cloned().collect()
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        let shown = self.unseen();
+        let once = std::mem::take(&mut self.once);
+        self.seen.extend(shown.iter().cloned());
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let work = async move { store.dismiss_alerts(&shown) };
+            if let Err(e) = cx.background_executor().spawn(work).await {
+                // 没能从磁盘上去掉，下次打开还会出现，所以重新显示。
+                _ = this.update(cx, |this, cx| {
+                    this.seen.retain(|w| !once.contains(w));
+                    this.once.extend(once);
+                    this.trouble = Some(format!("提示没能标为已读：{e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- 列表 ----
+
+    /// 按现在的位置和筛选重排列表与导航。
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let Some(overview) = &self.overview else { return };
+        self.nav = nav_items(overview, &self.listing.query.place);
+        if !self.finder.active() {
+            self.listing.browse(overview);
+        }
+        cx.notify();
+    }
+
+    /// 换位置或筛选之后调用。
+    fn requery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_scroll.set_offset(Default::default());
+        self.rebuild(cx);
+        if self.finder.active() {
+            self.request_search(cx);
+        } else if self.selected.as_ref().is_some_and(|id| self.listing.position(id).is_none()) {
+            self.select(None, window, cx);
+        }
+    }
+
+    fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing.query.place != place {
+            self.listing.query.place = place;
+            self.requery(window, cx);
+        }
+    }
+
+    fn change_query(&mut self, change: impl FnOnce(&mut Query), window: &mut Window, cx: &mut Context<Self>) {
+        change(&mut self.listing.query);
+        self.requery(window, cx);
+    }
+
+    fn select(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.gone = None;
+        let picked =
+            row.and_then(|i| self.listing.rows.get(i)).map(|r| (r.file.clone(), r.first_match(&self.listing.terms)));
+        let (file, term) = picked.unzip();
+        self.selected = file.as_ref().map(|f| f.id.clone());
+        if let Some(i) = row {
+            self.list_scroll.scroll_to_item(i, ScrollStrategy::Top);
+        }
+        self.preview.update(cx, |p, cx| {
+            p.show(file, window, cx);
+            if let Some(term) = term.flatten() {
+                p.find_text(&term, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, to: impl FnOnce(usize) -> usize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.listing.rows.len();
+        if count == 0 {
+            return;
+        }
+        let row = match self.selected.as_ref().and_then(|id| self.listing.position(id)) {
+            Some(at) => to(at).min(count - 1),
+            None => 0,
+        };
+        self.select(Some(row), window, cx);
+    }
+
+    fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.list_focus, cx);
+        if self.selected.as_ref().and_then(|id| self.listing.position(id)).is_none() {
+            self.move_selection(|_| 0, window, cx);
+        }
+    }
+
+    fn open_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_some() {
+            self.detail_open = true;
+            self.preview.update(cx, |p, cx| p.focus_body(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn move_nav(&mut self, to: impl FnOnce(usize) -> usize, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.nav.iter().position(|n| n.place == self.listing.query.place).unwrap_or(0);
+        let to = to(at).min(self.nav.len().saturating_sub(1));
+        if let Some(item) = self.nav.get(to) {
+            self.go(item.place.clone(), window, cx);
+            // 展开别的项目后位置会变。
+            let at = self.nav.iter().position(|n| n.place == self.listing.query.place);
+            self.nav_scroll.scroll_to_item(at.unwrap_or(0));
+        }
+    }
+
+    // ---- 搜索 ----
+
+    fn typed(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        self.finder.terms = text.split_whitespace().map(str::to_owned).collect();
+        if self.finder.active() {
+            self.request_search(cx);
+        } else {
+            self.finder.stop();
+            self.listing.terms.clear();
+            self.list_scroll.set_offset(Default::default());
+            self.rebuild(cx);
+        }
+        cx.notify();
+    }
+
+    /// 同一时间只有一个搜索。结果回来时条件已经变了，就丢掉再搜一次。
+    fn request_search(&mut self, cx: &mut Context<Self>) {
+        self.finder.generation += 1;
+        cx.notify();
+        if self.finder.running {
+            return;
+        }
+        self.finder.running = true;
+        let store = self.store.clone();
+        self._search = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(before) = this.update(cx, |this, _| this.finder.generation) else { return };
+                cx.background_executor().timer(TYPING).await;
+                let next = this.update(cx, |this, _| {
+                    let current = this.finder.generation;
+                    if !this.finder.active() {
+                        this.finder.running = false;
+                        return None;
+                    }
+                    // 还在输入，接着等。
+                    let request = (current == before)
+                        .then(|| (this.finder.terms.clone(), this.listing.query.search_filter(this.finder.everywhere)));
+                    Some((current, request))
+                });
+                let Ok(Some((generation, request))) = next else { return };
+                let Some((terms, filter)) = request else { continue };
+                let store = store.clone();
+                let started = Instant::now();
+                let words = terms.clone();
+                let work = async move { store.search(&words, &filter, Listing::LIMIT) };
+                let result = cx.background_executor().spawn(work).await;
+                trace::log(|| format!("搜索 {terms:?} {} ms", started.elapsed().as_millis()));
+                let done = this.update(cx, |this, cx| {
+                    if this.finder.generation != generation {
+                        return false;
+                    }
+                    this.finder.running = false;
+                    match result {
+                        Ok(found) => {
+                            this.finder.failed = None;
+                            this.listing.found(terms, found);
+                        }
+                        Err(Problem::NotConfigured(_)) => this.request_refresh(),
+                        Err(Problem::BadConfig(e) | Problem::BadRoot(e) | Problem::Busy(e)) => {
+                            this.finder.failed = Some(e);
+                        }
+                    }
+                    cx.notify();
+                    true
+                });
+                if done.unwrap_or(true) {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.typed(cx);
+        window.focus(&self.list_focus, cx);
+    }
+
+    /// Esc 依次关闭：目录、查找条、搜索、详情。
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav_open {
+            self.nav_open = false;
+        } else if self.preview.update(cx, |p, cx| p.close_find(window, cx)) {
+        } else if self.finder.active() {
+            self.leave_search(window, cx);
+        } else if self.detail_open {
+            self.detail_open = false;
+            window.focus(&self.list_focus, cx);
+        }
+        cx.notify();
+    }
+
+    // ---- 绘制 ----
+
+    fn header(&self, medium: bool, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        div()
+            .flex_none()
+            .h(px(52.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(14.))
+            .border_b_1()
+            .border_color(c.line)
+            .when(medium, |d| {
+                d.child(
+                    Button::new("menu")
+                        .outline()
+                        .size(px(32.))
+                        .icon(IconName::Menu)
+                        .accessibility_label("目录")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav_open = !this.nav_open;
+                            if this.nav_open {
+                                window.focus(&this.nav_focus, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!narrow, |d| d.child(div().flex_none().text_size(px(16.)).font_weight(bold()).child("Satchel")))
+            .child(
+                div().flex_1().flex().justify_center().child(
+                    div().key_context("SearchBox").w_full().max_w(px(620.)).child(
+                        Input::new(&self.input)
+                            .id("search")
+                            .aria_label("搜索文件名和正文")
+                            .h(px(34.))
+                            .bg(c.field)
+                            .bordered(false)
+                            .cleanable(true)
+                            .prefix(icon(IconName::Search, cx))
+                            .when(!medium, |i| {
+                                i.suffix(
+                                    note(cx)
+                                        .px(px(5.))
+                                        .border_1()
+                                        .border_color(c.strong_line)
+                                        .line_height(px(18.))
+                                        .child("Ctrl K"),
+                                )
+                            }),
+                    ),
+                ),
+            )
+    }
+
+    fn notices(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let c = colors(cx);
+        let all = self.show_all_notices;
+        let list = if all { self.every_notice() } else { self.unseen() };
+        if list.is_empty() {
+            return None;
+        }
+        let action = if all {
+            button("hide-notices", "收起").on_click(cx.listener(|this, _, _, cx| {
+                this.show_all_notices = false;
+                cx.notify();
+            }))
+        } else {
+            button("dismiss", "知道了").on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
+        };
+        let label = list.iter().map(notice_text).collect::<Vec<_>>().join("\n");
+        let lines = list.iter().map(|w| div().py(px(2.)).child(notice_text(w))).collect::<Vec<_>>();
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap(px(12.))
+                .px(px(14.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(c.line)
+                .bg(c.mark)
+                .child(icon(IconName::Bell, cx).text_color(c.ink).mt(px(4.)))
+                .child(
+                    div()
+                        .id("notices")
+                        .role(Role::Alert)
+                        .aria_label(label)
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(140.))
+                        .overflow_y_scrollbar()
+                        .children(lines),
+                )
+                .child(action),
+        )
+    }
+
+    /// 现在存在的全部提示，包括不紧急的和已经看过的。
+    fn every_notice(&self) -> Vec<Warning> {
+        self.once.iter().chain(&self.lasting).cloned().collect()
+    }
+
+    fn nav(&self, floating: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let here = &self.listing.query.place;
+        let height = if floating { px(40.) } else { px(28.) };
+        let items = self.nav.iter().enumerate().map(|(i, item)| {
+            let on = &item.place == here;
+            let place = item.place.clone();
+            let client = matches!(item.place, Place::Client(_));
+            div()
+                .id(("nav", i))
+                .role(Role::TreeItem)
+                .aria_label(item.label.clone())
+                .aria_selected(on)
+                .test_support()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_h(height)
+                .px(px(12.))
+                .py(px(2.))
+                .cursor_pointer()
+                .when(client, |d| d.pt(px(10.)).text_size(theme::SMALL).font_weight(bold()).text_color(c.muted))
+                .when(matches!(item.place, Place::Task(..)), |d| d.pl(px(38.)))
+                .when(matches!(item.place, Place::Project(_)), |d| d.child(icon(IconName::Folder, cx)))
+                .hover(|s| s.bg(c.hover))
+                .when(on, |d| d.bg(c.selected).child(marker(cx)))
+                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(item.label.clone())))
+                .child(note(cx).child(item.count.to_string()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.nav_focus, cx);
+                    this.nav_open = false;
+                    this.detail_open = false;
+                    this.go(place.clone(), window, cx);
+                }))
+        });
+        let frame = focus_frame(cx);
+        div()
+            .id("nav")
+            .role(Role::Tree)
+            .aria_label("目录")
+            .test_support()
+            .key_context("Nav")
+            .track_focus(&self.nav_focus)
+            .focus_visible(|s| s.shadow(frame))
+            .size_full()
+            .bg(c.band)
+            .border_r_1()
+            .border_color(if floating { c.strong_line } else { c.line })
+            .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
+            .vertical_scrollbar(&self.nav_scroll)
+            .py(px(8.))
+            .on_action(cx.listener(|this, _: &Up, w, cx| this.move_nav(|i| i.saturating_sub(1), w, cx)))
+            .on_action(cx.listener(|this, _: &Down, w, cx| this.move_nav(|i| i + 1, w, cx)))
+            .on_action(cx.listener(|this, _: &First, w, cx| this.move_nav(|_| 0, w, cx)))
+            .on_action(cx.listener(|this, _: &Last, w, cx| this.move_nav(|_| usize::MAX, w, cx)))
+            .on_action(cx.listener(|this, _: &Open, w, cx| {
+                this.nav_open = false;
+                this.enter_list(w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Right, w, cx| {
+                this.nav_open = false;
+                this.enter_list(w, cx);
+            }))
+            .children(items)
+    }
+
+    fn list(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let searching = self.finder.active();
+        let query = &self.listing.query;
+        let (title, place) = match (&self.finder.failed, searching) {
+            (Some(_), true) => ("搜索没有完成".to_owned(), query.place.search_label(self.finder.everywhere)),
+            (None, true) => {
+                let words = self.finder.terms.join(" ");
+                let title = if self.finder.running {
+                    format!("正在搜索“{words}”……")
+                } else {
+                    format!("“{words}”找到 {} 个文件", self.listing.total)
+                };
+                (title, query.place.search_label(self.finder.everywhere))
+            }
+            _ => (query.place.title(), query.place.subtitle()),
+        };
+        let widen = (searching && query.place != Place::All).then(|| {
+            let label = if self.finder.everywhere { query.place.narrow_label() } else { "搜全部项目" };
+            button("search-scope", label).on_click(cx.listener(|this, _, window, cx| {
+                this.finder.everywhere = !this.finder.everywhere;
+                this.requery(window, cx);
+            }))
+        });
+        let usages = std::iter::once(None).chain(Usage::ALL.map(Some)).enumerate().map(|(i, usage)| {
+            tab(("usage", i), usage.map_or("全部", Usage::as_str), query.usage == usage, cx)
+                .on_click(cx.listener(move |this, _, window, cx| this.change_query(|q| q.usage = usage, window, cx)))
+                .test_support()
+        });
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                // 标题右侧留给第三批的“新增”。
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .child(
+                                div()
+                                    .id("list-title")
+                                    .role(Role::Status)
+                                    .aria_label(title.clone())
+                                    .test_support()
+                                    .text_size(px(18.))
+                                    .line_height(px(24.))
+                                    .font_weight(bold())
+                                    .child(title),
+                            )
+                            .child(note(cx).child(place)),
+                    )
+                    .children(widen),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_none()
+                    .items_center()
+                    .gap_x(px(18.))
+                    .px(px(14.))
+                    .border_b_1()
+                    .border_color(c.line)
+                    .children(usages)
+                    .child(div().ml_auto().child(self.filter_menu(cx))),
+            )
+            .children(self.filter_line(cx))
+            .children(self.search_notes().map(|text| note(cx).px(px(14.)).py(px(6.)).child(text)))
+            .child(self.rows(width, cx))
+    }
+
+    fn filter_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.listing.query.clone();
+        let tags = self.overview.as_ref().map(|o| query.tags_here(o)).unwrap_or_default();
+        let active = query.extra_filters();
+        let label = if active == 0 { "筛选".to_owned() } else { format!("筛选 {active}") };
+        let this = cx.entity().downgrade();
+        tool("filter", label, Some(active > 0)).dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+            let item = |label: String, on: bool, change: Rc<dyn Fn(&mut Query)>| {
+                let this = this.clone();
+                PopupMenuItem::new(label).checked(on).on_click(move |_, window, cx| {
+                    let change = change.clone();
+                    _ = this.update(cx, |this, cx| this.change_query(|q| change(q), window, cx));
+                })
+            };
+            let mut menu = menu.scrollable(true).max_h(px(420.)).label("修改时间");
+            for period in Period::ALL {
+                let set = Rc::new(move |q: &mut Query| q.period = period);
+                menu = menu.item(item(period.label().into(), query.period == period, set));
+            }
+            menu = menu.separator().label(if tags.is_empty() { "这里没有带标签的文件" } else { "标签" });
+            for (tag, count) in &tags {
+                let on = query.tags.contains(tag);
+                let name = tag.clone();
+                let toggle = Rc::new(move |q: &mut Query| q.toggle_tag(&name));
+                menu = menu.item(item(format!("{tag}  {count}"), on, toggle));
+            }
+            menu
+        })
+    }
+
+    /// 时间和标签条件收在菜单里，开着的时候另起一行写明，免得忘了。
+    fn filter_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let query = &self.listing.query;
+        (query.extra_filters() > 0).then(|| {
+            let mut parts = Vec::new();
+            if query.period != Period::All {
+                parts.push(query.period.label().to_owned());
+            }
+            parts.extend(query.tags.iter().map(|t| format!("标签：{t}")));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(4.))
+                .bg(colors(cx).band)
+                .child(note(cx).flex_1().min_w_0().child(parts.join("，")))
+                .child(tool("clear-filter", "清除", None).on_click(cx.listener(|this, _, window, cx| {
+                    this.change_query(Query::clear_extra, window, cx);
+                })))
+        })
+    }
+
+    fn search_notes(&self) -> Option<String> {
+        if !self.finder.active() || self.finder.running {
+            return None;
+        }
+        let mut notes = Vec::new();
+        if self.listing.total > self.listing.rows.len() {
+            notes.push(format!("只列出最近修改的 {} 个。", self.listing.rows.len()));
+        }
+        if self.listing.partial > 0 {
+            let limit = crate::load::size(satchel_core::TEXT_INDEX_LIMIT as u64);
+            notes.push(format!("有 {} 个大文件只能搜到开头 {limit} 的内容。", self.listing.partial));
+        }
+        (!notes.is_empty()).then(|| notes.concat())
+    }
+
+    fn rows(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        if self.listing.rows.is_empty() {
+            return self.no_rows(cx).into_any_element();
+        }
+        let sizes: Vec<_> = self.listing.rows.iter().map(|r| size(px(0.), r.height())).collect();
+        // 太窄时先让出来源，保住文件名。
+        let show_source = width >= px(400.);
+        let frame = focus_frame(cx);
+        let list = v_virtual_list(cx.entity(), "rows", Rc::new(sizes), move |this, range, _, cx| {
+            this.visible_rows(range, show_source, cx)
+        });
+        div()
+            .id("file-list")
+            .role(Role::ListBox)
+            .aria_label("文件列表")
+            .test_support()
+            .key_context("FileList")
+            .track_focus(&self.list_focus)
+            .focus_visible(|s| s.shadow(frame))
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .on_action(cx.listener(|this, _: &Up, w, cx| this.move_selection(|i| i.saturating_sub(1), w, cx)))
+            .on_action(cx.listener(|this, _: &Down, w, cx| this.move_selection(|i| i + 1, w, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, w, cx| this.move_selection(|i| i.saturating_sub(10), w, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, w, cx| this.move_selection(|i| i + 10, w, cx)))
+            .on_action(cx.listener(|this, _: &First, w, cx| this.move_selection(|_| 0, w, cx)))
+            .on_action(cx.listener(|this, _: &Last, w, cx| this.move_selection(|_| usize::MAX, w, cx)))
+            .on_action(cx.listener(|this, _: &Open, w, cx| this.open_detail(w, cx)))
+            .on_action(cx.listener(|this, _: &Right, w, cx| this.open_detail(w, cx)))
+            .on_action(cx.listener(|this, _: &Left, w, cx| {
+                if window_is_wide(w) {
+                    w.focus(&this.nav_focus, cx);
+                }
+            }))
+            .child(list.track_scroll(&self.list_scroll))
+            .vertical_scrollbar(&self.list_scroll)
+            .into_any_element()
+    }
+
+    fn visible_rows(&mut self, range: Range<usize>, show_source: bool, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let c = colors(cx);
+        let this_year = jiff::Zoned::now().year();
+        let terms = &self.listing.terms;
+        range
+            .filter_map(|i| Some((i, self.listing.rows.get(i)?)))
+            .map(|(i, row)| {
+                let file = &row.file;
+                let on = self.selected.as_ref() == Some(&file.id);
+                let place = self.listing.location(file);
+                let lines = row.lines.iter().map(|(n, text)| {
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_none().child(n.to_string()))
+                        .child(div().flex_1().min_w_0().child(marked(text.clone(), terms, cx)))
+                });
+                div()
+                    .id(("row", i))
+                    .role(Role::ListBoxOption)
+                    .aria_label(file.name.clone())
+                    .aria_selected(on)
+                    .relative()
+                    .h(row.height())
+                    .w_full()
+                    .px(px(14.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.hover))
+                    .when(on, |d| d.bg(c.selected).child(marker(cx)))
+                    .child(
+                        div()
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(icon(file_icon(&file.name), cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(10.))
+                                    .child(div().min_w_0().child(marked(file.name.clone(), terms, cx)))
+                                    .when(!row.found, |d| {
+                                        d.children(
+                                            place.clone().map(|p| note(cx).flex_1().min_w(px(0.)).truncate().child(p)),
+                                        )
+                                    }),
+                            )
+                            .when(show_source, |d| {
+                                d.child(note(cx).w(px(56.)).flex_none().truncate().child(file.source.clone()))
+                            })
+                            .child(note(cx).w(px(84.)).flex_none().text_right().child(short_time(file, this_year))),
+                    )
+                    .when(row.found, |d| {
+                        d.child(
+                            note(cx)
+                                .pl(px(26.))
+                                .child(div().truncate().child(place.unwrap_or_default()))
+                                .children(lines),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.list_focus, cx);
+                        this.select(Some(i), window, cx);
+                        this.detail_open = true;
+                    }))
+            })
+            .collect()
+    }
+
+    fn no_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = self.finder.active();
+        let filtered = self.listing.query.extra_filters() > 0 || self.listing.query.usage.is_some();
+        let no_projects = self.overview.as_ref().is_some_and(|o| o.projects.is_empty() && o.files.is_empty());
+        let body = if let (Some(e), true) = (&self.finder.failed, searching) {
+            blank("搜索没有完成", e.clone(), cx)
+        } else if searching && self.finder.running {
+            blank("正在搜索……", "", cx)
+        } else if searching {
+            let elsewhere = self.listing.query.place != Place::All && !self.finder.everywhere;
+            blank("没有找到", if elsewhere { "换个词，或扩大到全部项目。" } else { "换个词试试。" }, cx)
+        } else if filtered {
+            blank("没有符合条件的文件", "换一个用途，或清除筛选。", cx).child(
+                button("reset-filter", "显示全部").mt(px(8.)).on_click(cx.listener(|this, _, window, cx| {
+                    this.change_query(
+                        |q| {
+                            q.usage = None;
+                            q.clear_extra();
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+            )
+        } else if no_projects {
+            blank("还没有登记项目", "在代码目录里运行下面的命令，登记后这里会自动出现：", cx)
+                .child(command("satchel project register --client 客户名 --name 项目名", cx))
+        } else {
+            blank("这里还没有文件", "用命令行存入后会自动出现：", cx).child(command("satchel add 文件路径", cx))
+        };
+        div().id("no-rows").test_support().track_focus(&self.list_focus).flex_1().overflow_y_scrollbar().child(body)
+    }
+
+    fn footer(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let counts = self.overview.as_ref().map(|o| format!("{} 个文件，{} 个项目", o.files.len(), o.projects.len()));
+        let root = self.overview.as_ref().map(|o| o.root.display().to_string());
+        let all = self.every_notice().len();
+        let state = if let Some(trouble) = &self.trouble {
+            Some(format!("{trouble}（会自动再试）"))
+        } else if !self.live && self.overview.is_some() {
+            Some(format!("系统不允许监视这么多目录，改为每 {} 秒检查一次", POLL.as_secs()))
+        } else {
+            None
+        };
+        note(cx)
+            .flex_none()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .gap(px(18.))
+            .px(px(14.))
+            .border_t_1()
+            .border_color(c.line)
+            .bg(c.band)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .children(counts.map(|t| div().id("counts").aria_label(t.clone()).test_support().flex_none().child(t)))
+            .when(!narrow, |d| d.children(root.map(|r| div().min_w_0().truncate().child(r))))
+            .children(
+                state.map(|s| div().id("trouble").test_support().min_w_0().truncate().text_color(c.danger).child(s)),
+            )
+            .when(all > 0, |d| {
+                d.child(
+                    Button::new("all-notices")
+                        .ghost()
+                        .ml_auto()
+                        .h(px(22.))
+                        .xsmall()
+                        .label(format!("{all} 条提示"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_all_notices = !this.show_all_notices;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn obstacle(&self, problem: &Problem, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let body = div().max_w(px(720.)).flex().flex_col().gap(px(12.)).items_start();
+        let title = |t: &'static str| div().text_size(px(22.)).font_weight(bold()).child(t);
+        let retry = button("retry", "重新检查").on_click(cx.listener(|this, _, _, _| this.request_refresh()));
+        let body = match problem {
+            Problem::NotConfigured(path) => {
+                let example = "root = \"~/satchel\"";
+                let path = printable(&path.display().to_string());
+                body.child(title("还没有设置存放目录"))
+                    .child("Satchel 要知道把资料放在哪里。照下面两步做，完成后这里会自动刷新。")
+                    .child("1. 建一个空目录，不要放在任何 git 仓库里。例如：")
+                    .child(command("mkdir -p ~/satchel", cx))
+                    .child(format!("2. 新建配置文件 {path}，写入："))
+                    .child(command(example, cx))
+            }
+            Problem::BadConfig(message) => body
+                .child(title("配置文件有错误"))
+                .child(message.clone())
+                .child(div().text_color(c.muted).child("改好保存后，这里会自动恢复。")),
+            Problem::BadRoot(message) | Problem::Busy(message) => {
+                body.child(title("存放目录现在不能用")).child(message.clone()).child(
+                    div()
+                        .text_color(c.muted)
+                        .child("如果它在移动硬盘或网络盘上，请先接好。恢复后这里会自动刷新，资料没有被改动。"),
+                )
+            }
+        };
+        div()
+            .id("obstacle")
+            .role(Role::Alert)
+            .test_support()
+            .track_focus(&self.list_focus)
+            .size_full()
+            .overflow_y_scrollbar()
+            .px(px(40.))
+            .py(px(32.))
+            .child(body.child(retry))
+    }
+}
+
+/// 一直存在、每次扫描都会重新发现的情况。
+fn lasting_notices(overview: &Overview) -> Vec<Warning> {
+    let broken = overview.broken_projects.iter().map(|b| Warning {
+        path: b.name.to_string(),
+        message: b.message.clone(),
+        urgent: true,
+    });
+    let trash = overview.unreadable_trash.iter().map(|t| Warning {
+        path: String::new(),
+        message: format!("回收站条目 {} 读不出来，没有改动它。内容在 {}", t.trash_id, t.directory.display()),
+        urgent: false,
+    });
+    broken.chain(overview.warnings.iter().cloned()).chain(trash).collect()
+}
+
+fn notice_text(warning: &Warning) -> String {
+    if warning.path.is_empty() || warning.message.contains(&warning.path) {
+        printable(&warning.message)
+    } else {
+        format!("{}：{}", printable(&warning.path), printable(&warning.message))
+    }
+}
+
+/// 选中项左侧的竖条。
+fn marker(cx: &App) -> Div {
+    div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(colors(cx).accent)
+}
+
+/// 可以复制的一行命令。
+fn command(text: &'static str, cx: &App) -> impl IntoElement {
+    let c = colors(cx);
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .border_1()
+                .border_color(c.strong_line)
+                .bg(c.band)
+                .font_family(gpui_kit::component::Theme::global(cx).mono_font_family.clone())
+                .text_size(theme::SMALL)
+                .child(text),
+        )
+        .child(tool(SharedString::from(format!("copy-{text}")), "复制", None).on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+        }))
+}
+
+fn short_time(file: &FileInfo, this_year: i16) -> String {
+    let time = file.changed_at.to_zoned(jiff::tz::TimeZone::system());
+    time.strftime(if time.year() == this_year { "%m-%d %H:%M" } else { "%Y-%m-%d" }).to_string()
+}
+
+fn window_is_wide(window: &Window) -> bool {
+    window.viewport_size().width > MEDIUM
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let width = window.viewport_size().width;
+        let medium = width <= MEDIUM;
+        let narrow = width <= NARROW;
+        let ready = self.overview.is_some();
+        let list_width = match (medium, narrow) {
+            (_, true) => width,
+            (true, _) => width * (1. / 2.15),
+            _ => (width - NAV_WIDTH) * (1. / 2.15),
+        }
+        .max(px(300.));
+        self.preview.update(cx, |p, _| p.alone = narrow);
+
+        let main = if let Some(problem) = self.problem.clone() {
+            self.obstacle(&problem, cx).into_any_element()
+        } else if !ready {
+            blank("正在读取存放目录……", "", cx).id("starting").test_support().into_any_element()
+        } else {
+            let show_list = !narrow || !self.detail_open;
+            let show_detail = !narrow || self.detail_open;
+            let detail = match &self.gone {
+                Some(name) => {
+                    let text = format!("“{name}”已经不在这里了");
+                    blank(text, "它可能被删除了，或者正在被移动。", cx).id("gone").test_support().into_any_element()
+                }
+                None => self.preview.clone().into_any_element(),
+            };
+            div()
+                .size_full()
+                .flex()
+                .when(!medium, |d| d.child(div().w(NAV_WIDTH).h_full().flex_none().child(self.nav(false, cx))))
+                .when(show_list, |d| {
+                    d.child(
+                        div()
+                            .h_full()
+                            .map(|d| if narrow { d.flex_1() } else { d.w(list_width).flex_none() })
+                            .min_w_0()
+                            .when(!narrow, |d| d.border_r_1().border_color(c.line))
+                            .child(self.list(list_width, cx)),
+                    )
+                })
+                .when(show_detail, |d| d.child(div().flex_1().min_w_0().h_full().child(detail)))
+                .into_any_element()
+        };
+        let drawer = medium && self.nav_open && ready;
+        div()
+            .id("satchel")
+            .key_context("Satchel")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(c.paper)
+            .text_color(c.ink)
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.input.update(cx, |i, cx| {
+                    i.focus(window, cx);
+                    i.select_all(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| this.enter_list(window, cx)))
+            .on_action(cx.listener(|this, _: &Find, window, cx| {
+                this.preview.update(cx, |p, cx| p.open_find(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.preview.update(cx, |p, cx| p.step(true, cx))))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.preview.update(cx, |p, cx| p.step(false, cx))))
+            .on_action(
+                cx.listener(|this, _: &OpenExternal, _, cx| this.preview.update(cx, |p, cx| p.open_external(cx))),
+            )
+            .on_action(cx.listener(|this, _: &Refresh, _, _| this.request_refresh()))
+            .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
+            .child(self.header(medium, narrow, cx))
+            .children(self.notices(cx))
+            .child(div().flex_1().min_h_0().relative().child(main).when(drawer, |d| {
+                d.child(div().id("drawer-backdrop").absolute().inset_0().occlude().on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.nav_open = false;
+                        cx.notify();
+                    },
+                )))
+                .child(div().absolute().top_0().bottom_0().left_0().w(px(270.)).occlude().child(self.nav(true, cx)))
+            }))
+            .child(self.footer(narrow, cx))
+    }
+}

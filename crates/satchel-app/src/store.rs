@@ -51,7 +51,10 @@ pub struct Loaded {
 
 impl Store {
     /// `changed` 在存放目录或配置有变化时收到信号。
-    pub fn new(open: impl Fn() -> Result<Satchel> + Send + Sync + 'static, changed: async_channel::Sender<()>) -> Store {
+    pub fn new(
+        open: impl Fn() -> Result<Satchel> + Send + Sync + 'static,
+        changed: async_channel::Sender<()>,
+    ) -> Store {
         Store { open: Arc::new(open), watch: Arc::new(Mutex::new(Watch::new(changed))) }
     }
 
@@ -100,9 +103,10 @@ impl Watch {
         }
         let Some(watcher) = &mut self.watcher else { return false };
 
-        let clients = fs::read_dir(root).into_iter().flatten().flatten().filter(|e| {
-            e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().as_encoded_bytes().starts_with(b".")
-        });
+        let clients =
+            fs::read_dir(root).into_iter().flatten().flatten().filter(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().as_encoded_bytes().starts_with(b".")
+            });
         let mut wanted: HashMap<PathBuf, RecursiveMode> =
             clients.map(|e| (e.path(), RecursiveMode::Recursive)).collect();
         wanted.insert(root.to_owned(), RecursiveMode::NonRecursive);
@@ -119,13 +123,14 @@ impl Watch {
         let mut live = true;
         for (dir, mode) in wanted {
             let Some(ino) = inode(&dir) else { continue };
-            if !self.watched.contains_key(&dir) {
-                if watcher.watch(&dir, mode).is_ok() {
-                    self.watched.insert(dir, ino);
-                } else {
-                    // 多半是超过了系统允许的监视数量。
-                    live = false;
-                }
+            if self.watched.contains_key(&dir) {
+                continue;
+            }
+            if watcher.watch(&dir, mode).is_ok() {
+                self.watched.insert(dir, ino);
+            } else {
+                // 多半是超过了系统允许的监视数量。
+                live = false;
             }
         }
         live
@@ -214,16 +219,17 @@ mod tests {
 
         // 新建的客户目录里再存文件，也要看得到。
         let other = open().unwrap();
-        other.register(&Registration { client: Some("甲方".into()), name: Some("报表".into()), repos: vec![] }).unwrap();
+        other
+            .register(&Registration { client: Some("甲方".into()), name: Some("报表".into()), repos: vec![] })
+            .unwrap();
         assert!(noticed(), "登记项目");
         settle();
         store.load().unwrap();
         settle();
-        let new = NewFile {
-            project: Some("甲方/报表".parse().unwrap()),
-            name: Some("a.md".into()),
-            ..NewFile::default()
-        };
+        let new =
+            NewFile {
+                project: Some("甲方/报表".parse().unwrap()), name: Some("a.md".into()), ..NewFile::default()
+            };
         let file = other.add(Input::Reader(&mut &b"one"[..]), &new).unwrap().file;
         assert!(noticed(), "存入文件");
         settle();

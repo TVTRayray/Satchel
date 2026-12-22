@@ -42,11 +42,11 @@ impl Sheet {
         let current = self.current == Some(CellMatch { row, column });
         let c = colors(cx);
         let terms = if self.query.is_empty() { &[][..] } else { std::slice::from_ref(&self.query) };
-        div()
-            .size_full()
-            .overflow_hidden()
-            .when(current, |d| d.border_2().border_color(c.accent))
-            .child(marked(self.text(row, column).replace(['\n', '\r'], " "), terms, cx))
+        div().size_full().overflow_hidden().when(current, |d| d.border_2().border_color(c.accent)).child(marked(
+            self.text(row, column).replace(['\n', '\r'], " "),
+            terms,
+            cx,
+        ))
     }
 }
 

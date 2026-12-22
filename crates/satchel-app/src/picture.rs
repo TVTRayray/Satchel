@@ -70,14 +70,7 @@ impl Picture {
             }
             image = imageops::thumbnail(&image, (w / 2).max(1), (h / 2).max(1));
         }
-        Picture {
-            width,
-            height,
-            levels,
-            zoom: Zoom::FitWidth,
-            offset: Point::default(),
-            viewport: Bounds::default(),
-        }
+        Picture { width, height, levels, zoom: Zoom::FitWidth, offset: Point::default(), viewport: Bounds::default() }
     }
 
     /// 一个图片像素占多少逻辑像素。100% 是一个图片像素对一个屏幕物理像素。
@@ -107,6 +100,11 @@ impl Picture {
             point(center.x - px(at.x * new), center.y - px(at.y * new))
         };
         self.clamp(factor);
+    }
+
+    /// 文件内容更新后，沿用原来的缩放和位置。
+    pub fn adopt(&mut self, old: &Picture) {
+        (self.zoom, self.offset, self.viewport) = (old.zoom, old.offset, old.viewport);
     }
 
     pub fn pan(&mut self, delta: Point<Pixels>, factor: f32) {

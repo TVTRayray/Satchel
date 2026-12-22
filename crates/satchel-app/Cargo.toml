@@ -19,3 +19,7 @@ notify.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+
+# `gpui_kit::actions!` 展开的代码里有编译器不认识的 qnx。
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
