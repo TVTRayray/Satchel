@@ -1000,15 +1000,17 @@ impl Shell {
             }
             Problem::BadConfig(message) => body
                 .child(title("配置文件有错误"))
-                .child(message.clone())
-                .child(div().text_color(c.muted).child("改好保存后，这里会自动恢复。")),
-            Problem::BadRoot(message) | Problem::Busy(message) => {
-                body.child(title("存放目录现在不能用")).child(message.clone()).child(
+                // 解析错误用箭头指出位置，等宽才对得准。
+                .child(
                     div()
-                        .text_color(c.muted)
-                        .child("如果它在移动硬盘或网络盘上，请先接好。恢复后这里会自动刷新，资料没有被改动。"),
+                        .font_family(gpui_kit::component::Theme::global(cx).mono_font_family.clone())
+                        .child(message.trim_end().to_owned()),
                 )
-            }
+                .child(div().text_color(c.muted).child("改好保存后，这里会自动恢复。")),
+            Problem::BadRoot(message) | Problem::Busy(message) => body
+                .child(title("存放目录现在不能用"))
+                .child(message.clone())
+                .child(div().text_color(c.muted).child("恢复后这里会自动刷新，资料没有被改动。")),
         };
         div()
             .id("obstacle")
