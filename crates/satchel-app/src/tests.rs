@@ -246,8 +246,8 @@ async fn older_search_results_never_replace_newer_ones(cx: &mut TestAppContext) 
         w.press("ctrl-k", cx);
         w.input("coke", cx);
     });
-    // 有时停够了，前一个搜索已经开始；有时还没有。
-    cx.executor().timer(Duration::from_millis(151)).await;
+    // 正好等到开始搜索的那一刻：接着输入时，前一个搜索有时还没开始，有时正在进行，有时已经完成。
+    cx.executor().timer(Duration::from_millis(150)).await;
     ui.act(cx, |w, cx| w.input(" rate", cx));
     ui.until(cx, |w, _| label(w, "list-title").contains("找到 1 个")).await;
     ui.act(cx, |w, _| assert_eq!(rows(w), ["二.md"]));
