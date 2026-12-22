@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::{fmt, path::Path, str::FromStr};
 
 pub const DEFAULT_CLIENT: &str = "个人";
 pub const DEFAULT_TASK: &str = "未归类";
@@ -117,6 +117,11 @@ pub fn printable(text: &str) -> String {
         if c.is_control() || hidden { out.extend(c.escape_default()) } else { out.push(c) }
     }
     out
+}
+
+/// 写进提示和报错的路径。
+pub(crate) fn shown(path: &Path) -> String {
+    printable(&path.display().to_string())
 }
 
 /// 新建时的名称检查。点开头的名称留给 `.versions`、`.trash`、`.meta.json` 等内部用途。

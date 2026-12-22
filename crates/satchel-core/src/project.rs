@@ -5,7 +5,7 @@ use crate::{
     fsx::{self, FORMAT},
     git,
     layout::Layout,
-    names::{ProjectName, check_name, printable},
+    names::{ProjectName, check_name, printable, shown},
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ impl RepoRef {
     pub(crate) fn from_dir(dir: &Path, layout: &Layout) -> Result<RepoRef> {
         let real = dir.canonicalize().at("打开代码目录", dir)?;
         if !real.is_dir() {
-            return Err(Error::Invalid(format!("{} 不是目录", real.display())));
+            return Err(Error::Invalid(format!("{} 不是目录", shown(&real))));
         }
         let repo = match git::discover(&real) {
             Some(repo) => RepoRef { dir: git::main_top(&repo), git_common_dir: Some(repo.common) },
@@ -38,8 +38,8 @@ impl RepoRef {
         if layout.root.starts_with(&repo.dir) || repo.dir.starts_with(&layout.root) {
             return Err(Error::Invalid(format!(
                 "代码目录 {} 与存放路径 {} 互相包含，不能登记",
-                repo.dir.display(),
-                layout.root.display()
+                shown(&repo.dir),
+                shown(&layout.root)
             )));
         }
         if repo.dir.to_str().is_none() {
@@ -136,7 +136,7 @@ impl Registry {
             if let Some(owner) = self.matching(|r| r.same(repo)).into_iter().find(|p| &p.name != name) {
                 return Err(Error::Exists(format!(
                     "{} 已经登记给项目 {}",
-                    repo.dir.display(),
+                    shown(&repo.dir),
                     printable(&owner.name.to_string())
                 )));
             }
@@ -169,7 +169,7 @@ fn only<'a>(found: Vec<&'a Project>, dir: &Path) -> Result<&'a Project> {
         [one] => Ok(one),
         many => Err(Error::Ambiguous(format!(
             "{} 同时登记给了多个项目：{}。请用户检查这些项目目录里的 {FILE}",
-            dir.display(),
+            shown(dir),
             many.iter().map(|p| printable(&p.name.to_string())).collect::<Vec<_>>().join("、")
         ))),
     }

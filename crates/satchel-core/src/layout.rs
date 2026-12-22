@@ -5,7 +5,7 @@
 //!   .satchel.json              标记这是 Satchel 的存放目录
 //!   .lock  .tmp/               进程锁；写到一半的文件
 //!   .swap/                     正在替换的文件，中断后据此收尾
-//!   .alerts.json               还没告诉有权看到的人的事件；它不能用时另记在 .alerts-more.json
+//!   .alerts.json               还没告诉有权看到的人的事件；它不能用时另记在 .alerts-*.json
 //!   .versions/objects/ab/<哈希>  每份内容存一次：既是当前内容的基线，也是旧版本
 //!   .versions/files/<编号>.json 每个文件的版本记录
 //!   .trash/<编号>/entry.json, file/<文件名>
@@ -31,7 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 平时只用第一个。它读不了或由更新版本写入时不动它，改记到第二个里。
+/// 平时只用第一个。它读不了或由更新版本写入时不动它，改记到第二个里；
+/// 都不能用时再另建 `.alerts-<编号>.json`。
 const ALERT_FILES: [&str; 2] = [".alerts.json", ".alerts-more.json"];
 
 /// 超过这个大小的文件不留版本。
@@ -220,31 +221,59 @@ impl Layout {
     // ---- 一次性事件 ----
 
     pub fn has_alerts(&self) -> bool {
-        ALERT_FILES.iter().any(|name| fs::symlink_metadata(self.root.join(name)).is_ok())
+        !self.alert_files().is_empty()
+    }
+
+    /// 已有的提示文件，常用的两个在前。
+    fn alert_files(&self) -> Vec<String> {
+        let names = fs::read_dir(&self.root).into_iter().flatten().flatten();
+        let mut found: Vec<String> = names
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| ALERT_FILES.contains(&n.as_str()) || (n.starts_with(".alerts-") && n.ends_with(".json")))
+            .collect();
+        found.sort_by_key(|n| (ALERT_FILES.iter().position(|f| f == n).unwrap_or(ALERT_FILES.len()), n.clone()));
+        found
     }
 
     /// 要在造成事件的改动落盘之前调用，这样中途被杀也不会漏掉；重复的只记一次。
     pub fn add_alerts(&self, new: &[Alert]) -> Result<()> {
-        if new.is_empty() {
+        let files = self.alert_files();
+        let known: Vec<Alert> = files
+            .iter()
+            .filter_map(|name| fsx::read_json::<AlertFile>(&self.root.join(name)).ok()?)
+            .flat_map(|file| file.alerts)
+            .collect();
+        let mut fresh: Vec<Alert> = Vec::new();
+        for alert in new {
+            if !known.contains(alert) && !fresh.contains(alert) {
+                fresh.push(alert.clone());
+            }
+        }
+        if fresh.is_empty() {
             return Ok(());
         }
-        let add = |alerts: &mut Vec<Alert>| {
-            for alert in new {
-                if !alerts.contains(alert) {
-                    alerts.push(alert.clone());
-                }
+        let others = files.into_iter().filter(|n| !ALERT_FILES.contains(&n.as_str()));
+        for name in ALERT_FILES.map(str::to_owned).into_iter().chain(others) {
+            if self.update_alerts(&name, |alerts| alerts.extend_from_slice(&fresh)).is_ok() {
+                return Ok(());
             }
-        };
-        self.update_alerts(ALERT_FILES[0], add).or_else(|_| self.update_alerts(ALERT_FILES[1], add))
+        }
+        self.update_alerts(&format!(".alerts-{}.json", fsx::new_id()), |alerts| alerts.extend(fresh))
     }
 
     /// 取走 `wanted` 选中的，其余留下。读不了的文件保留原样，换成一条说明。调用方要持有锁。
     pub fn take_alerts(&self, wanted: impl Fn(&Alert) -> bool) -> Vec<Alert> {
-        let mut out = Vec::new();
-        for name in ALERT_FILES {
-            let taken = self.update_alerts(name, |alerts| out.extend(alerts.extract_if(.., |a| wanted(a))));
-            if let Err(e) = taken {
-                out.push(Alert::new("", format!("有提示没能取出，文件保留未动：{e}")));
+        let mut out: Vec<Alert> = Vec::new();
+        for name in self.alert_files() {
+            let mut taken = Vec::new();
+            if let Err(e) = self.update_alerts(&name, |alerts| taken.extend(alerts.extract_if(.., |a| wanted(a)))) {
+                taken.push(Alert::new("", format!("有提示没能取出，文件保留未动：{e}")));
+            }
+            // 一份文件坏过又恢复时，同一条可能两份里都有。
+            for alert in taken {
+                if !out.contains(&alert) {
+                    out.push(alert);
+                }
             }
         }
         out
@@ -339,9 +368,14 @@ impl Layout {
         self.root.join(".versions/objects").join(&hash[..2]).join(hash)
     }
 
+    /// 前缀目录被换成符号链接时按没有处理：外面的文件不可信，当成已有就会少留一份内容。
     pub fn has_object(&self, hash: &str, size: u64) -> bool {
-        fsx::valid_hash(hash)
-            && fs::symlink_metadata(self.object_path(hash)).is_ok_and(|m| m.is_file() && m.len() == size)
+        if !fsx::valid_hash(hash) {
+            return false;
+        }
+        let path = self.object_path(hash);
+        path.parent().is_some_and(fsx::is_real_dir)
+            && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
     }
 
     /// 留一份内容。必须是独立的副本：硬链接会随外部软件的原地改写一起变。
@@ -370,6 +404,7 @@ impl Layout {
             return Err(Error::Corrupt("版本记录里的哈希不正确".into()));
         }
         let path = self.object_path(hash);
+        check_real_dir(path.parent().expect("对象路径总有上级"))?;
         let staged = fsx::stage(&self.tmp(), &mut fsx::open_plain(&path).at("读取旧版本", &path)?)?;
         if staged.hash != hash {
             return Err(Error::Corrupt(format!("旧版本 {} 已损坏，没有恢复", path.display())));

@@ -1108,6 +1108,123 @@ fn unusable_alert_file_neither_blocks_nor_loses_alerts() {
     }
 }
 
+/// 每次扫描都会重新产生同一条提示：一次无法收尾的替换。
+fn unfinished_swap(f: &Fixture) {
+    let dir = f.dir("store/.swap/eeeeeeeeeeee");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("record.json"), "{bad").unwrap();
+    fs::write(dir.join("held"), "还在").unwrap();
+}
+
+#[test]
+fn an_alert_recorded_in_both_files_is_shown_once() {
+    let first = |f: &Fixture| f.dir("store/.alerts.json");
+    let count = |f: &Fixture| f.alerts(&f.human()).iter().filter(|a| a.contains("无法收尾")).count();
+
+    // 第一份先坏后好：提示先记进第二份，恢复后又产生一次。
+    let f = Fixture::new();
+    unfinished_swap(&f);
+    fs::create_dir(first(&f)).unwrap();
+    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    fs::remove_dir(first(&f)).unwrap();
+    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    assert_eq!(count(&f), 1);
+
+    // 第一份先好后坏再好：看不到第一份里有没有，只能取的时候去重。
+    let f = Fixture::new();
+    unfinished_swap(&f);
+    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    let kept = f.dir("kept.json");
+    fs::rename(first(&f), &kept).unwrap();
+    fs::create_dir(first(&f)).unwrap();
+    f.human().list(&Filter { scope: Scope::All, ..Filter::default() }).unwrap();
+    fs::remove_dir(first(&f)).unwrap();
+    fs::rename(&kept, first(&f)).unwrap();
+    assert_eq!(count(&f), 1);
+}
+
+#[test]
+fn alerts_survive_when_every_known_file_is_unusable() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    let theirs = f.open(Caller::agent("Pi").unwrap(), Some(&f.dir("other"))).unwrap();
+    fs::create_dir(f.dir("store/.alerts.json")).unwrap();
+    let newer = "{\"format\": 2, \"alerts\": []}";
+    fs::write(f.dir("store/.alerts-more.json"), newer).unwrap();
+    fs::remove_file(f.disk("工作文档/a.md")).unwrap();
+
+    // 别的项目先发现，它看不到这条提示，但也不能弄丢或因此失败。
+    theirs.list(&Filter::default()).unwrap();
+    assert!(!f.alerts(&theirs).iter().any(|a| a.contains("a.md")));
+    let ours = f.agent();
+    ours.list(&Filter::default()).unwrap();
+    let seen = f.alerts(&ours);
+    assert_eq!(seen.iter().filter(|a| a.contains("a.md") && a.contains("已被外部删除")).count(), 1, "{seen:?}");
+    assert_eq!(seen.iter().filter(|a| a.contains("没能取出")).count(), 2, "{seen:?}");
+    // 已经看过的不再出现，坏的两份保持原样，也没有留下别的提示文件。
+    assert_eq!(f.alerts(&ours).len(), 2);
+    assert!(f.dir("store/.alerts.json").is_dir());
+    assert_eq!(fs::read_to_string(f.dir("store/.alerts-more.json")).unwrap(), newer);
+    let left = fs::read_dir(f.dir("store")).unwrap().flatten();
+    assert_eq!(left.filter(|e| e.file_name().to_string_lossy().starts_with(".alerts")).count(), 2);
+}
+
+#[test]
+fn object_directory_replaced_by_a_link_is_not_trusted() {
+    let f = Fixture::new();
+    f.add("a.md", "第一版的内容");
+    f.write("a.md", "第二版的内容").unwrap();
+    let current = f.agent().locate(&target("a.md")).unwrap().revision;
+    let prefix = f.dir("store/.versions/objects").join(&current[..2]);
+    let outside = f.dir("outside");
+    fs::rename(&prefix, &outside).unwrap();
+    symlink(&outside, &prefix).unwrap();
+    // 外面放一份大小相同的假内容。
+    let fake = outside.join(&current);
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&fake, "Z".repeat("第二版的内容".len())).unwrap();
+    let before = tree(&outside);
+
+    // 旧内容留不了底，就不能写入；放行的话第二版就找不回来了。
+    assert!(f.write("a.md", "第三版的内容").is_err());
+    assert_eq!(fs::read_to_string(f.disk("工作文档/a.md")).unwrap(), "第二版的内容");
+    // 外部改掉之后，也不能把外面的假内容当成第二版。
+    fs::write(f.disk("工作文档/a.md"), "外部改的内容").unwrap();
+    let versions = f.agent().versions(&target("a.md"));
+    assert!(versions.is_err() || versions.unwrap().versions.iter().all(|v| v.hash != current));
+    assert_eq!(tree(&outside), before);
+
+    // 真内容在外面也不读：换成链接之后就不算存放路径里的东西了。
+    fs::remove_file(&prefix).unwrap();
+    f.agent().list(&Filter::default()).unwrap();
+    let first = f.versions("a.md")[0].hash.clone();
+    let prefix = f.dir("store/.versions/objects").join(&first[..2]);
+    let elsewhere = f.dir("elsewhere");
+    fs::rename(&prefix, &elsewhere).unwrap();
+    symlink(&elsewhere, &prefix).unwrap();
+    assert!(f.agent().read(&target("a.md"), Some(1)).is_err());
+}
+
+#[test]
+fn registration_conflicts_stay_on_one_line() {
+    let f = Fixture::new();
+    let dir = f.dir("仓库\n提示：伪造");
+    fs::create_dir(&dir).unwrap();
+    let register = |name: &str| {
+        f.human().register(&Registration { client: None, name: Some(name.into()), repos: vec![dir.clone()] })
+    };
+    register("一").unwrap();
+    let message = register("二").unwrap_err().to_string();
+    assert!(message.contains("已经登记给") && !message.contains('\n'), "{message:?}");
+
+    // 两个项目都登记了同一个目录（手工改过登记文件）。
+    let store = f.dir("store/个人");
+    fs::create_dir(store.join("二")).unwrap();
+    fs::copy(store.join("一/.project.json"), store.join("二/.project.json")).unwrap();
+    let message = f.open(Caller::human(), Some(&dir)).err().unwrap().to_string();
+    assert!(message.contains("同时登记给了") && !message.contains('\n'), "{message:?}");
+}
+
 #[test]
 fn losing_tags_is_announced() {
     let f = Fixture::new();
