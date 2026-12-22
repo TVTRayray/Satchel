@@ -11,11 +11,11 @@ use satchel_core::{
 };
 use std::os::unix::fs::FileExt;
 
-/// 超过这个大小的文本只读开头和结尾。
+/// 超过这个大小的文本只读开头和结尾。表格放得下的 CSV 例外，见 [`CSV_LIMIT`]。
 pub const TEXT_LIMIT: u64 = 5 * 1024 * 1024;
 /// 开头和结尾各读多少。
 const EDGE: usize = 256 * 1024;
-/// 不超过这个大小的 CSV 全部载入表格。
+/// 不超过这个大小的 CSV 全部载入，表格和源码都是。48 MB 的源码不换行、不高亮，界面停顿约 0.5 秒。
 pub const CSV_LIMIT: u64 = 50 * 1024 * 1024;
 /// 超过这个大小的 Markdown 只显示源码，文本也默认不自动换行。
 pub const SMALL_TEXT: usize = 200 * 1024;
@@ -150,10 +150,16 @@ fn load_table(file: &FileInfo, mut opened: Opened, options: &Options) -> Result<
 
 fn load_text(file: &FileInfo, mut opened: Opened, options: &Options) -> Result<Option<TextDoc>, String> {
     let mut doc = TextDoc { size: opened.size, language: language(&file.name), ..TextDoc::default() };
-    if opened.size <= TEXT_LIMIT {
+    // 表格放得下的 CSV，源码也要能全部看到、查到。
+    let limit = if Kind::of(&file.name) == Kind::Csv { CSV_LIMIT } else { TEXT_LIMIT };
+    if opened.size <= limit {
         let (bytes, _) = opened.bytes().map_err(|e| e.to_string())?;
         let Some(text) = decode(&bytes, options.encoding, false) else { return Ok(None) };
         (doc.text, doc.encoding, doc.lossy) = (text.content, text.encoding, text.lossy);
+        if opened.size > TEXT_LIMIT {
+            // 语法分析要占好几倍的内存和时间。
+            doc.language = "plaintext";
+        }
     } else if !load_edges(&opened, options, &mut doc)? {
         return Ok(None);
     }
@@ -290,6 +296,19 @@ mod tests {
         assert_eq!((doc.omitted, doc.text.len()), (0, TEXT_LIMIT as usize));
         let doc = text(load_bytes("a.txt", &vec![b'\n'; TEXT_LIMIT as usize + 1], &auto()));
         assert!(doc.omitted > 0);
+    }
+
+    #[test]
+    fn csv_source_is_complete_up_to_the_table_limit() {
+        let row = "2026-12-22,测试站点,398.2\n";
+        let bytes = row.repeat(TEXT_LIMIT as usize / row.len() + 1000);
+        let source = Options { source: true, ..auto() };
+        let doc = text(load_bytes("a.csv", bytes.as_bytes(), &source));
+        assert!(doc.whole() && doc.text == bytes && doc.notes().is_empty());
+        assert_eq!(doc.language, "plaintext");
+        // 太大放不进表格的，才只看首尾。
+        let doc = text(load_bytes("a.csv", &vec![b'\n'; CSV_LIMIT as usize + 1], &auto()));
+        assert!(doc.omitted > 0 && doc.notes()[0].contains("查找只覆盖"));
     }
 
     #[test]

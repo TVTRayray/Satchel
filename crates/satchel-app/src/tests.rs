@@ -615,3 +615,26 @@ async fn find_recounts_after_changing_the_encoding(cx: &mut TestAppContext) {
         ui.until(cx, |w, _| label(w, "find-count") == expected).await;
     }
 }
+
+/// 表格按单元格查，跨逗号的内容要到源码里查；中间的内容也得查得到。
+#[gpui_kit::test]
+async fn large_csv_source_can_be_searched_in_full(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let half = "2026-12-22,测试站点,398.2\n".repeat(100_000);
+    let text = format!("日期,站点,焦率\n{half}2026-12-23,正中间,1\n{half}");
+    assert!(text.len() > 5 << 20);
+    f.add("大.csv", &text);
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "大.csv").await;
+    ui.until_shows(cx, "2026-12-22").await;
+    ui.act(cx, |w, cx| w.click("source", cx));
+    ui.until(cx, |_, cx| ui.shell.read(cx).preview.read(cx).editor().is_some()).await;
+    ui.act(cx, |w, cx| {
+        assert!(w.try_find("notes").is_none());
+        // 换行要在界面线程排几十秒，不给这个按钮。
+        assert!(w.try_find("wrap").is_none());
+        w.press("ctrl-f", cx);
+        w.input("23,正中间", cx);
+    });
+    ui.until(cx, |w, _| label(w, "find-count") == "1 / 1").await;
+}
