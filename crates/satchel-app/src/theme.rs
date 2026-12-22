@@ -13,8 +13,10 @@ use std::sync::Arc;
 /// 界面字体。中文粗体要由字体自己提供，所以必须指定带粗体的中文字体。
 const UI_FONTS: [&str; 5] =
     ["Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Source Han Sans CN", "WenQuanYi Micro Hei"];
-/// 等宽字体。没有中文字形时由系统回退补上。
-const MONO_FONTS: [&str; 4] = ["JetBrains Mono", "Noto Sans Mono CJK SC", "Noto Sans Mono", "DejaVu Sans Mono"];
+/// 等宽字体。自带中文字形的排在前面：中英文列宽对得齐，没有连字，
+/// 换行排版也不用反复找回退字体，实测比 JetBrains Mono 快近两倍。
+const MONO_FONTS: [&str; 5] =
+    ["Noto Sans Mono CJK SC", "Sarasa Mono SC", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono"];
 
 pub const SMALL: gpui_kit::Pixels = px(13.);
 
@@ -134,7 +136,8 @@ pub fn apply(dark: bool, cx: &mut App) {
             theme.mono_font_family = mono.into();
         }
         theme.font_size = px(15.);
-        theme.mono_font_size = SMALL;
+        // 汉字占两格：14 像素时一格正好 7 像素。
+        theme.mono_font_size = px(14.);
         theme.radius = px(0.);
         theme.radius_lg = px(0.);
         theme.window_radius = px(0.);

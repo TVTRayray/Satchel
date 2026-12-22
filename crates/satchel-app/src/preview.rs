@@ -39,13 +39,16 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// 方向键一次滚动多少。
 const LINE: Pixels = px(40.);
-/// 正文超过这个大小时，打开自动换行要排好几秒，先告诉用户。
-const SLOW_WRAP: usize = 1024 * 1024;
+/// 正文超过这个大小时，换行排版要停顿 1 秒以上（每 MB 约 2 秒，组件库只能在界面线程做）：
+/// 打开前先告诉用户；窗口变宽窄或文件更新会触发重排，这时直接关掉。
+const SLOW_WRAP: usize = 400 * 1024;
+const WRAPPING: &str = "内容较大，正在排版，界面会停顿几秒到十几秒……";
+const WRAP_CLOSED: &str = "内容较大，窗口宽度或文件变了以后要重新排版，已先关闭自动换行。需要时再打开。";
 
 pub enum PreviewEvent {
     /// 窄窗口里返回列表。
@@ -90,7 +93,9 @@ pub struct Preview {
     options: Options,
     /// 用户手动选的；没选过时按大小决定。
     wrap: Option<bool>,
-    wrapping: bool,
+    wrap_note: Option<&'static str>,
+    /// 大文本开着自动换行时的窗口宽度。
+    wrapped_at: Option<Pixels>,
     show_info: bool,
     copied: bool,
     view: View,
@@ -130,7 +135,8 @@ impl Preview {
             open_with: BTreeMap::new(),
             options: Options::default(),
             wrap: None,
-            wrapping: false,
+            wrap_note: None,
+            wrapped_at: None,
             show_info: false,
             copied: false,
             view: View::Loading,
@@ -187,6 +193,8 @@ impl Preview {
         self.clear(window, cx);
         self.options = Options::default();
         self.wrap = None;
+        self.wrap_note = None;
+        self.wrapped_at = None;
         self.problem = None;
         self.copied = false;
         self.show_info = false;
@@ -294,6 +302,7 @@ impl Preview {
     fn loaded(&mut self, result: Result<Content, String>, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let generation = self.generation;
         let focused = self.focus_target(cx).contains_focused(window, cx);
+        self.wrap_note = self.wrap_note.filter(|note| *note != WRAPPING);
         let old = std::mem::replace(&mut self.view, View::Loading);
         self.view = match (result, old) {
             (Err(e), old) => {
@@ -349,7 +358,13 @@ impl Preview {
                 };
                 self.release(old, window, cx);
                 self.describe(&doc);
+                let slow = self.text_len > SLOW_WRAP;
+                if self.wrapped_at.take().is_some() && slow {
+                    self.wrap = Some(false);
+                    self.wrap_note = Some(WRAP_CLOSED);
+                }
                 let wrap = self.wraps();
+                self.wrapped_at = (wrap && slow).then(|| window.viewport_size().width);
                 let whole = doc.omitted == 0;
                 let editor = cx.new(|cx| {
                     let mut state = EditorState::new(window, cx)
@@ -360,7 +375,10 @@ impl Preview {
                         .searchable(false)
                         .replaceable(false);
                     state.set_value(doc.text, window, cx);
-                    if let Some(offset) = offset {
+                    if let Some(mut offset) = offset {
+                        if wrap {
+                            offset.x = px(0.);
+                        }
                         state.set_scroll_offset(offset, cx);
                     }
                     state
@@ -429,31 +447,39 @@ impl Preview {
         self.notes = doc.notes();
     }
 
-    fn wraps(&self) -> bool {
+    pub fn wraps(&self) -> bool {
         self.wrap.unwrap_or(self.text_len <= SMALL_TEXT)
     }
 
     fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.wraps();
         self.wrap = Some(on);
+        self.wrap_note = None;
+        self.wrapped_at = None;
         let View::Text(editor) = &self.view else { return };
-        let editor = editor.clone();
-        if on && self.text_len > SLOW_WRAP {
-            // 排版只能在界面线程做；先把说明画出来再开始。
-            self.wrapping = true;
-            cx.on_next_frame(window, move |_, window, cx| {
-                cx.on_next_frame(window, move |this, window, cx| {
-                    let started = Instant::now();
-                    editor.update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
-                    trace::log(|| format!("换行排版 {} ms", started.elapsed().as_millis()));
-                    this.wrapping = false;
-                    cx.notify();
-                });
-            });
+        if on {
+            // 组件库的 `set_soft_wrap(true)` 会按两种宽度各排一遍；重建编辑器只排一遍。
+            // 排版只能在界面线程做，大文本先留出几帧把说明画出来。
+            let slow = self.text_len > SLOW_WRAP;
+            self.wrap_note = slow.then_some(WRAPPING);
+            self.load_after(if slow { Duration::from_millis(100) } else { Duration::ZERO }, true, window, cx);
         } else {
-            editor.update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
+            editor.clone().update(cx, |e, cx| e.set_soft_wrap(false, window, cx));
         }
         cx.notify();
+    }
+
+    /// 大文本开着自动换行时，窗口每变一次宽度都要重排一遍；在排版之前关掉。
+    fn drop_slow_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wrapped_at.is_none_or(|width| width == window.viewport_size().width) {
+            return;
+        }
+        self.wrapped_at = None;
+        self.wrap = Some(false);
+        self.wrap_note = Some(WRAP_CLOSED);
+        if let View::Text(editor) = &self.view {
+            editor.clone().update(cx, |e, cx| e.set_soft_wrap(false, window, cx));
+        }
     }
 
     fn set_encoding(&mut self, encoding: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -824,7 +850,7 @@ impl Preview {
 
     fn strip(&self, cx: &App) -> Option<impl IntoElement> {
         let c = colors(cx);
-        let wrapping = self.wrapping.then(|| "内容较大，正在排版，界面会停顿几秒……".to_owned());
+        let wrapping = self.wrap_note.map(str::to_owned);
         let notes: Vec<String> = self.notes.iter().cloned().chain(wrapping).collect();
         if notes.is_empty() && self.problem.is_none() {
             return None;
@@ -1071,6 +1097,7 @@ impl Preview {
 
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_slow_wrap(window, cx);
         let base = div().size_full().flex().flex_col().overflow_hidden();
         let Some(file) = self.file.clone() else {
             let hint = "在中间一栏选一个文件，这里显示它的内容。";

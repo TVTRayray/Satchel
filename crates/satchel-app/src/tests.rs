@@ -425,3 +425,30 @@ async fn leaving_a_file_releases_its_editor(cx: &mut TestAppContext) {
     ui.until_shows(cx, "文档").await;
     ui.until(cx, |_, _| editor.upgrade().is_none()).await;
 }
+
+#[gpui_kit::test]
+async fn slow_wrapping_is_dropped_before_it_repeats(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let text = "2026-12-22 INFO 虚构日志\n".repeat(16_000);
+    assert!(text.len() > 400 << 10 && text.len() < 5 << 20);
+    let file = f.add("大.log", &text);
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "大.log").await;
+    ui.until_shows(cx, "虚构日志").await;
+    let wraps = |cx: &App| ui.shell.read(cx).preview.read(cx).wraps();
+    ui.act(cx, |_, cx| assert!(!wraps(cx)));
+
+    // 窗口变宽窄。
+    ui.act(cx, |w, cx| w.click("wrap", cx));
+    ui.until(cx, |w, cx| wraps(cx) && w.try_find("notes").is_none()).await;
+    cx.simulate_window_resize(ui.handle, size(px(1100.), px(800.)));
+    ui.until(cx, |w, cx| !wraps(cx) && label(w, "notes").contains("已先关闭自动换行")).await;
+
+    // 文件被别人更新。
+    ui.act(cx, |w, cx| w.click("wrap", cx));
+    ui.until(cx, |w, cx| wraps(cx) && w.try_find("notes").is_none()).await;
+    fs::write(&file.path, format!("{text}新的一行\n")).unwrap();
+    ui.refresh(cx);
+    ui.until_shows(cx, "新的一行").await;
+    ui.act(cx, |w, cx| assert!(!wraps(cx) && label(w, "notes").contains("已先关闭自动换行")));
+}
