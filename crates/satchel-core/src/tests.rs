@@ -1972,7 +1972,9 @@ fn the_limit_on_told_alerts_covers_every_file() {
     let first = f.dir("store/.alerts.json");
     fs::create_dir(&first).unwrap();
     add("", 0, 150);
-    assert_eq!(human.take_alerts().unwrap().len(), 150);
+    // 除了这些，可能还有一条说第一份不能用。
+    let count = |told: Vec<Warning>| told.iter().filter(|w| w.message.parse::<usize>().is_ok()).count();
+    assert_eq!(count(human.take_alerts().unwrap()), 150);
     fs::remove_dir(&first).unwrap();
     add("", 1000, 150);
     // 看不到乙方的 agent 说的，不算乙方那几条说过。
@@ -2056,17 +2058,6 @@ fn linked_files_stay_inside_the_project() {
     let object = fs::read_dir(object).unwrap().next().unwrap().unwrap().path();
     let object = format!("../../../../{}", object.strip_prefix(&root).unwrap().display());
 
-    for (link, real) in [
-        ("图.png", &near),
-        ("./图.png", &near),
-        ("../输入资料/图.png", &beside),
-        ("../../周报/输入资料/图.png", &other_task),
-        // 绕出去又回到同一个项目，最后的位置没有问题。
-        ("../../../报表/日报/输入资料/图.png", &beside),
-        ("链到同项目.png", &beside),
-    ] {
-        assert_eq!(file.linked(&root, link).as_ref(), Some(real), "{link}");
-    }
     for link in [
         "../../../../乙方/接口/联调/图.png",
         "../../../报表二/日报/图.png",
@@ -2087,5 +2078,16 @@ fn linked_files_stay_inside_the_project() {
         "",
     ] {
         assert_eq!(file.linked(&root, link), None, "{link}");
+    }
+    for (link, real) in [
+        ("图.png", &near),
+        ("./图.png", &near),
+        ("../输入资料/图.png", &beside),
+        ("../../周报/输入资料/图.png", &other_task),
+        // 绕出去又回到同一个项目，最后的位置没有问题。
+        ("../../../报表/日报/输入资料/图.png", &beside),
+        ("链到同项目.png", &beside),
+    ] {
+        assert_eq!(file.linked(&root, link).as_ref(), Some(real), "{link}");
     }
 }
