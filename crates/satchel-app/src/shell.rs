@@ -8,7 +8,7 @@ use crate::{
     store::{Loaded, Problem, Store},
     theme::{self, bold, colors, note},
     trace,
-    widgets::{Probe as _, blank, button, focus_frame, icon, marked, tab, tool},
+    widgets::{Probe as _, blank, button, focus_ring, icon, marked, tab, tool},
 };
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Pixels, Role, ScrollHandle,
@@ -612,15 +612,13 @@ impl Shell {
                     this.go(place.clone(), window, cx);
                 }))
         });
-        let frame = focus_frame(cx);
-        div()
+        let nav = div()
             .id("nav")
             .role(Role::Tree)
             .aria_label("目录")
             .test_support()
             .key_context("Nav")
             .track_focus(&self.nav_focus)
-            .focus_visible(|s| s.shadow(frame))
             .size_full()
             .bg(c.band)
             .border_r_1()
@@ -641,7 +639,8 @@ impl Shell {
                 this.nav_open = false;
                 this.enter_list(w, cx);
             }))
-            .children(items)
+            .children(items);
+        div().relative().size_full().child(nav).child(focus_ring(&self.nav_focus))
     }
 
     fn list(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -739,7 +738,8 @@ impl Shell {
                     _ = this.update(cx, |this, cx| this.change_query(|q| change(q), window, cx));
                 })
             };
-            let mut menu = menu.scrollable(true).max_h(px(420.)).label("修改时间");
+            // 不给时间一组加标题：菜单打开时会滚到选中的一项，把标题藏起来。
+            let mut menu = menu.scrollable(true).max_h(px(480.));
             for period in Period::ALL {
                 let set = Rc::new(move |q: &mut Query| q.period = period);
                 menu = menu.item(item(period.label().into(), query.period == period, set));
@@ -800,7 +800,6 @@ impl Shell {
         let sizes: Vec<_> = self.listing.rows.iter().map(|r| size(px(0.), r.height())).collect();
         // 太窄时先让出来源，保住文件名。
         let show_source = width >= px(400.);
-        let frame = focus_frame(cx);
         let list = v_virtual_list(cx.entity(), "rows", Rc::new(sizes), move |this, range, _, cx| {
             this.visible_rows(range, show_source, cx)
         });
@@ -811,7 +810,6 @@ impl Shell {
             .test_support()
             .key_context("FileList")
             .track_focus(&self.list_focus)
-            .focus_visible(|s| s.shadow(frame))
             .flex_1()
             .min_h_0()
             .relative()
@@ -830,6 +828,7 @@ impl Shell {
             }))
             .child(list.track_scroll(&self.list_scroll))
             .vertical_scrollbar(&self.list_scroll)
+            .child(focus_ring(&self.list_focus))
             .into_any_element()
     }
 

@@ -2,12 +2,13 @@
 
 use crate::theme::{bold, colors};
 use gpui_kit::{
-    AnyElement, App, BoxShadow, ElementId, FontWeight, HighlightStyle, IntoElement, SharedString, Styled, StyledText,
+    AnyElement, App, BorderStyle, BoxShadow, ElementId, FocusHandle, FontWeight, HighlightStyle, IntoElement,
+    SharedString, Styled, StyledText, Window, canvas,
     component::{
         Icon, Selectable as _,
         button::{Button, ButtonVariants as _},
     },
-    div,
+    div, outline,
     prelude::*,
     px,
 };
@@ -29,6 +30,18 @@ impl<T> Probe for T {}
 /// 键盘焦点所在处的内描边。
 pub fn focus_frame(cx: &App) -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(0.), colors(cx).ink).spread_radius(px(2.)).inset()]
+}
+
+/// 大块区域的焦点框，放在最后一个子元素：画在内容上面，不会被选中行之类盖住。
+pub fn focus_ring(handle: &FocusHandle) -> impl IntoElement + use<> {
+    let handle = handle.clone();
+    let paint = move |bounds, _, window: &mut Window, cx: &mut App| {
+        if window.last_input_was_keyboard() && handle.contains_focused(window, cx) {
+            let ring = outline(bounds, colors(cx).ink, BorderStyle::Solid);
+            window.paint_quad(ring.border_widths(px(2.)));
+        }
+    };
+    canvas(|_, _, _| (), paint).absolute().inset_0().size_full()
 }
 
 /// 有边框的按钮。

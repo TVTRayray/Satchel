@@ -501,13 +501,14 @@ impl Satchel {
 
     /// 取走需要当场告诉调用者的事：外部删除、记录损坏、读不了的文件等。每次操作之后都应调用。
     ///
-    /// 只返回有权看到的；其余留着，等有权看到的调用者来取。
+    /// 只返回有权看到的；其余留着，等有权看到的调用者来取。取过的不再返回，但要等用户在界面上看过
+    /// （[`Satchel::dismiss_alerts`]）才从磁盘上去掉，免得只有 agent 知道。
     pub fn take_alerts(&self) -> Result<Vec<Warning>> {
         let mut out = std::mem::take(&mut *self.urgent.lock().unwrap_or_else(|e| e.into_inner()));
         out.retain(|w| self.can_view_path(&w.path));
         if self.check_switch(Action::View).is_ok() && self.layout.has_alerts() {
             let _lock = self.layout.lock()?;
-            let taken = self.layout.take_alerts(|a| self.can_view_path(&a.path));
+            let taken = self.layout.tell_alerts(|a| self.can_view_path(&a.path));
             out.extend(taken.into_iter().map(Warning::from));
         }
         Ok(out)
@@ -521,8 +522,7 @@ impl Satchel {
         }
         let _lock = self.layout.lock()?;
         let wanted = |a: &Alert| self.can_view_path(&a.path) && seen.contains(&Warning::from(a.clone()));
-        self.layout.take_alerts(wanted);
-        Ok(())
+        self.layout.drop_alerts(wanted)
     }
 
     fn visible_warnings(&self, warnings: Vec<Warning>) -> Vec<Warning> {

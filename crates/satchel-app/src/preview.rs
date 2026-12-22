@@ -11,7 +11,7 @@ use crate::{
     table_view::Sheet,
     theme::{bold, colors, note},
     trace,
-    widgets::{Probe as _, blank, button, focus_frame, tab, tool},
+    widgets::{Probe as _, blank, button, focus_ring, tab, tool},
 };
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable as _,
@@ -1043,11 +1043,14 @@ impl Render for Preview {
         };
         let mut context = KeyContext::default();
         context.add("PreviewBody");
-        let frame = focus_frame(cx);
         let body =
             if self.show_info { self.info(&file, cx).into_any_element() } else { self.content(&file, window, cx) };
         // 编辑器和表格自己接收焦点，其余的由外层接。
-        let own_focus = !self.show_info && matches!(self.view, View::Text(_) | View::Table(_));
+        let (own_focus, focus) = match &self.view {
+            View::Text(editor) if !self.show_info => (true, editor.focus_handle(cx)),
+            View::Table(table) if !self.show_info => (true, table.focus_handle(cx)),
+            _ => (false, self.body.clone()),
+        };
         base.child(self.header(&file, cx))
             .child(self.tabs(&file, cx))
             .when(self.finding && self.searchable(), |d| d.child(self.find_bar(cx)))
@@ -1062,7 +1065,6 @@ impl Render for Preview {
                     .when(!own_focus, |d| {
                         d.key_context(context)
                             .track_focus(&self.body)
-                            .focus_visible(|s| s.shadow(frame))
                             .on_action(cx.listener(|this, _: &Down, w, cx| this.scroll(LINE, w, cx)))
                             .on_action(cx.listener(|this, _: &Up, w, cx| this.scroll(-LINE, w, cx)))
                             .on_action(cx.listener(|this, _: &Left, w, cx| this.scroll_sideways(-LINE, w, cx)))
@@ -1078,7 +1080,8 @@ impl Render for Preview {
                             .on_action(cx.listener(|this, _: &First, w, cx| this.scroll(px(-1e7), w, cx)))
                             .on_action(cx.listener(|this, _: &Last, w, cx| this.scroll(px(1e7), w, cx)))
                     })
-                    .child(body),
+                    .child(body)
+                    .child(focus_ring(&focus)),
             )
             .child(trace::first_paint(matches!(self.view, View::Loading)))
             .into_any_element()

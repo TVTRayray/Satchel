@@ -1166,8 +1166,10 @@ fn alerts_survive_when_every_known_file_is_unusable() {
     let seen = f.alerts(&ours);
     assert_eq!(seen.iter().filter(|a| a.contains("a.md") && a.contains("已被外部删除")).count(), 1, "{seen:?}");
     assert_eq!(seen.iter().filter(|a| a.contains("没能取出")).count(), 2, "{seen:?}");
-    // 已经看过的不再出现，坏的两份保持原样，也没有留下别的提示文件。
+    // 说过的不再出现，坏的两份保持原样；用户看过之后，另建的提示文件也清掉。
     assert_eq!(f.alerts(&ours).len(), 2);
+    let human = f.human();
+    human.dismiss_alerts(&human.overview().unwrap().alerts).unwrap();
     assert!(f.dir("store/.alerts.json").is_dir());
     assert_eq!(fs::read_to_string(f.dir("store/.alerts-more.json")).unwrap(), newer);
     let left = fs::read_dir(f.dir("store")).unwrap().flatten();
@@ -1553,6 +1555,39 @@ fn overview_shows_everything_and_keeps_alerts_until_dismissed() {
 
     // 五个开关不影响人，但 agent 要能跨项目才能用。
     assert_eq!(code(f.agent().overview()), "permission_denied");
+}
+
+#[test]
+fn alerts_told_to_an_agent_still_reach_the_user() {
+    let f = Fixture::new();
+    let lose = |name: &str| {
+        f.add(name, "日志");
+        fs::remove_file(f.disk(&format!("日志临时/{name}"))).unwrap();
+        f.agent().list(&Filter::default()).unwrap();
+    };
+    lose("run.log");
+    // 命令行只说一次，界面上还在。
+    let agent = f.agent();
+    assert_eq!(f.alerts(&agent).len(), 1);
+    assert!(f.alerts(&agent).is_empty());
+    let human = f.human();
+    let seen = human.overview().unwrap().alerts;
+    assert_eq!(seen.len(), 1);
+
+    // 同样的事又发生一次，要再说一次，但不重复列出。
+    lose("run.log");
+    assert_eq!(f.alerts(&agent).len(), 1);
+    assert_eq!(human.overview().unwrap().alerts, seen);
+    human.dismiss_alerts(&seen).unwrap();
+    assert!(human.overview().unwrap().alerts.is_empty());
+    assert!(!f.dir("store/.alerts.json").exists());
+
+    // 一直没人看时只留最近的。
+    let many: Vec<_> = (0..250).map(|i| crate::layout::Alert::new("", i.to_string())).collect();
+    crate::layout::Layout::open(&f.dir("store")).unwrap().add_alerts(&many).unwrap();
+    assert_eq!(f.alerts(&human).len(), 250);
+    let left = human.overview().unwrap().alerts;
+    assert_eq!((left.len(), left[0].message.as_str()), (200, "50"));
 }
 
 #[test]

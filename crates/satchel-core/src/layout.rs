@@ -5,7 +5,7 @@
 //!   .satchel.json              标记这是 Satchel 的存放目录
 //!   .lock  .tmp/               进程锁；写到一半的文件
 //!   .swap/                     正在替换的文件，中断后据此收尾
-//!   .alerts.json               还没告诉有权看到的人的事件；它不能用时另记在 .alerts-*.json
+//!   .alerts.json               用户还没在界面上看过的事件；它不能用时另记在 .alerts-*.json
 //!   .versions/objects/ab/<哈希>  每份内容存一次：既是当前内容的基线，也是旧版本
 //!   .versions/files/<编号>.json 每个文件的版本记录
 //!   .trash/<编号>/entry.json, file/<文件名>
@@ -34,6 +34,8 @@ use std::{
 /// 平时只用第一个。它读不了或由更新版本写入时不动它，改记到第二个里；
 /// 都不能用时再另建 `.alerts-<编号>.json`。
 const ALERT_FILES: [&str; 2] = [".alerts.json", ".alerts-more.json"];
+/// 命令行说过、用户还没在界面上看过的，最多留这么多条。
+const TOLD_ALERTS: usize = 200;
 
 /// 超过这个大小的文件不留版本。
 pub const VERSION_SIZE_LIMIT: u64 = 50 * 1024 * 1024;
@@ -96,16 +98,25 @@ pub(crate) struct TrashRecord {
 }
 
 /// 扫描时发现的、只会出现一次的事件。先落盘，等有权看到的人运行命令时再给出。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Alert {
     /// 相对存放路径的位置，权限过滤靠它；空的表示与具体项目无关。
     pub path: String,
     pub message: String,
+    /// 命令行已经说过。agent 知道了不等于用户知道了，所以还要留到用户在界面上看过。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+}
+
+impl PartialEq for Alert {
+    fn eq(&self, other: &Alert) -> bool {
+        (&self.path, &self.message) == (&other.path, &other.message)
+    }
 }
 
 impl Alert {
     pub fn new(path: impl Into<String>, message: impl Into<String>) -> Alert {
-        Alert { path: path.into(), message: message.into() }
+        Alert { path: path.into(), message: message.into(), told: false }
     }
 }
 
@@ -242,6 +253,8 @@ impl Layout {
             .iter()
             .filter_map(|name| fsx::read_json::<AlertFile>(&self.root.join(name)).ok()?)
             .flat_map(|file| file.alerts)
+            // 说过之后又发生一次，要重新说。
+            .filter(|a| !a.told)
             .collect();
         let mut fresh: Vec<Alert> = Vec::new();
         for alert in new {
@@ -254,7 +267,11 @@ impl Layout {
         }
         let others = files.into_iter().filter(|n| !ALERT_FILES.contains(&n.as_str()));
         for name in ALERT_FILES.map(str::to_owned).into_iter().chain(others) {
-            if self.update_alerts(&name, |alerts| alerts.extend_from_slice(&fresh)).is_ok() {
+            let add = |alerts: &mut Vec<Alert>| {
+                alerts.retain(|a| !fresh.contains(a));
+                alerts.extend_from_slice(&fresh);
+            };
+            if self.update_alerts(&name, add).is_ok() {
                 return Ok(());
             }
         }
@@ -278,22 +295,48 @@ impl Layout {
         out
     }
 
-    /// 取走 `wanted` 选中的，其余留下。读不了的文件保留原样，换成一条说明。调用方要持有锁。
-    pub fn take_alerts(&self, wanted: impl Fn(&Alert) -> bool) -> Vec<Alert> {
+    /// 给出 `wanted` 选中、还没说过的，并记下已经说过。读不了的文件保留原样，换成一条说明。调用方要持有锁。
+    pub fn tell_alerts(&self, wanted: impl Fn(&Alert) -> bool) -> Vec<Alert> {
         let mut out: Vec<Alert> = Vec::new();
         for name in self.alert_files() {
-            let mut taken = Vec::new();
-            if let Err(e) = self.update_alerts(&name, |alerts| taken.extend(alerts.extract_if(.., |a| wanted(a)))) {
-                taken.push(Alert::new("", format!("有提示没能取出，文件保留未动：{e}")));
+            let new = |a: &Alert| !a.told && wanted(a);
+            let read = fsx::read_json::<AlertFile>(&self.root.join(&name));
+            if read.is_ok_and(|file| !file.unwrap_or_default().alerts.iter().any(new)) {
+                continue;
+            }
+            let mut found = Vec::new();
+            let tell = |alerts: &mut Vec<Alert>| {
+                for alert in alerts.iter_mut().filter(|a| new(a)) {
+                    alert.told = true;
+                    found.push(alert.clone());
+                }
+                // 从不打开界面的话没人来清，只留最近的。
+                let spare = alerts.iter().filter(|a| a.told).count().saturating_sub(TOLD_ALERTS);
+                alerts.extract_if(.., |a| a.told).take(spare).for_each(drop);
+            };
+            if let Err(e) = self.update_alerts(&name, tell) {
+                found.push(Alert::new("", format!("有提示没能取出，文件保留未动：{e}")));
             }
             // 一份文件坏过又恢复时，同一条可能两份里都有。
-            for alert in taken {
+            for alert in found {
                 if !out.contains(&alert) {
                     out.push(alert);
                 }
             }
         }
         out
+    }
+
+    /// 用户看过了，从磁盘上去掉。调用方要持有锁。
+    pub fn drop_alerts(&self, seen: impl Fn(&Alert) -> bool) -> Result<()> {
+        for name in self.alert_files() {
+            // 读不了的文件里没有用户能看到的提示，不用动。
+            let read = fsx::read_json::<AlertFile>(&self.root.join(&name));
+            if read.is_ok_and(|file| file.unwrap_or_default().alerts.iter().any(&seen)) {
+                self.update_alerts(&name, |alerts| alerts.retain(|a| !seen(a)))?;
+            }
+        }
+        Ok(())
     }
 
     fn update_alerts(&self, name: &str, change: impl FnOnce(&mut Vec<Alert>)) -> Result<()> {
