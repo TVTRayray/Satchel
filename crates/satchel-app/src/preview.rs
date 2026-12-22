@@ -576,6 +576,7 @@ impl Preview {
                     // 没有“滚动到当前处”的接口，走一步再退回来。
                     e.next_search_match(cx);
                     e.previous_search_match(cx);
+                    settle_sideways(false, cx);
                 }
             }),
             View::Markdown(md) => {
@@ -653,7 +654,10 @@ impl Preview {
         }
         let total = self.counts(cx).1;
         if let View::Text(editor) = &self.view {
-            editor.update(cx, |e, cx| if forward { e.next_search_match(cx) } else { e.previous_search_match(cx) });
+            editor.update(cx, |e, cx| {
+                walk(e, forward, cx);
+                settle_sideways(forward, cx);
+            });
         } else if total > 0 {
             self.current = (self.current + if forward { 1 } else { total - 1 }) % total;
             self.mark_current(true, cx);
@@ -1160,6 +1164,28 @@ impl Render for Preview {
             .child(trace::first_paint(matches!(self.view, View::Loading)))
             .into_any_element()
     }
+}
+
+fn walk(editor: &mut EditorState, forward: bool, cx: &mut Context<EditorState>) {
+    if forward {
+        editor.next_search_match(cx)
+    } else {
+        editor.previous_search_match(cx)
+    };
+}
+
+/// 跳到屏幕外的一行时，组件只滚了上下，那一行排过版才会调左右。等它画出来，再退一步、走回来。
+///
+/// 按来时的方向走回来，上下位置不变。
+fn settle_sideways(forward: bool, cx: &mut Context<EditorState>) {
+    cx.spawn(async move |editor, cx| {
+        cx.background_executor().timer(Duration::from_millis(40)).await;
+        _ = editor.update(cx, |editor, cx| {
+            walk(editor, !forward, cx);
+            walk(editor, forward, cx);
+        });
+    })
+    .detach();
 }
 
 /// 文档里的图片：只认同一个项目里的相对路径，不下载网络图片。

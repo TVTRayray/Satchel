@@ -647,3 +647,25 @@ async fn large_csv_source_can_be_searched_in_full(cx: &mut TestAppContext) {
     });
     ui.until(cx, |w, _| label(w, "find-count") == "1 / 1").await;
 }
+
+/// 不换行的长行里，跳到屏幕外的匹配时左右也要滚到位。
+#[gpui_kit::test]
+async fn find_scrolls_sideways_too(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let filler = format!("{}\n", "a,".repeat(1500));
+    let text = format!("{f}{}mark\n{}mark{f}{}", "a,".repeat(1200), filler.repeat(150), filler.repeat(150), f = filler);
+    f.add("宽.log", &text);
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "宽.log").await;
+    ui.until_shows(cx, "mark").await;
+    let x = |cx: &App| ui.shell.read(cx).preview.read(cx).editor().unwrap().read(cx).scroll_offset().x;
+    ui.act(cx, |w, cx| {
+        w.press("ctrl-f", cx);
+        w.input("mark", cx);
+    });
+    ui.until(cx, |w, cx| label(w, "find-count") == "1 / 2" && x(cx) < px(-5000.)).await;
+    ui.act(cx, |w, cx| w.press("f3", cx));
+    ui.until(cx, |w, cx| label(w, "find-count") == "2 / 2" && x(cx) > px(-200.)).await;
+    ui.act(cx, |w, cx| w.press("shift-f3", cx));
+    ui.until(cx, |w, cx| label(w, "find-count") == "1 / 2" && x(cx) < px(-5000.)).await;
+}
