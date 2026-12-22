@@ -100,12 +100,15 @@ pub fn size(bytes: u64) -> String {
 
 /// 在后台线程执行。`opened` 已经打开，之后文件被改名或删除也读得完。
 pub fn load(file: &FileInfo, opened: Opened, options: &Options) -> Result<Content, String> {
+    if opened.size == 0 {
+        return Ok(Content::Unavailable("这个文件是空的。".into()));
+    }
     let kind = Kind::of(&file.name);
     match kind {
         Kind::External => Ok(Content::Unavailable("这种文件不在软件里预览。".into())),
         Kind::Image => Picture::decode(opened.handle)
             .map(Content::Picture)
-            .or_else(|reason| Ok(Content::Unavailable(format!("图片打不开：{reason}")))),
+            .or_else(|reason| Ok(Content::Unavailable(format!("图片打不开：{reason}。")))),
         Kind::Csv if opened.size <= CSV_LIMIT && !options.source => load_table(file, opened, options),
         _ => {
             let Some(doc) = load_text(file, opened, options)? else {
@@ -316,7 +319,9 @@ mod tests {
 
     #[test]
     fn other_files_show_a_reason() {
-        for (name, bytes) in [("a.pdf", &b"%PDF"[..]), ("a.bin", b"\0\x01\x02"), ("a.png", b"not an image")] {
+        for (name, bytes) in
+            [("a.pdf", &b"%PDF"[..]), ("a.bin", b"\0\x01\x02"), ("a.png", b"not an image"), ("空.md", b"")]
+        {
             assert!(matches!(load_bytes(name, bytes, &auto()), Content::Unavailable(_)), "{name}");
         }
         let html = text(load_bytes("a.html", b"<script>alert(1)</script>", &auto()));

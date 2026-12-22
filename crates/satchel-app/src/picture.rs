@@ -4,8 +4,12 @@
 //! 有了逐级副本，任何显示比例都能找到一份只需再缩小不到一半的。
 
 use gpui_kit::{Bounds, Corners, Pixels, Point, RenderImage, Window, point, px, size};
-use image::{DynamicImage, Frame, ImageDecoder, ImageReader, RgbaImage, imageops};
-use std::{fs::File, io::BufReader, sync::Arc};
+use image::{DynamicImage, Frame, ImageDecoder, ImageError, ImageReader, RgbaImage, imageops, metadata::Orientation};
+use std::{
+    fs::File,
+    io::{BufReader, ErrorKind},
+    sync::Arc,
+};
 
 const TILE: u32 = 2048;
 /// 解码后超过这个大小就不打开，免得占满内存（约 2.6 亿像素）。
@@ -44,17 +48,23 @@ pub struct Picture {
 impl Picture {
     pub fn decode(file: File) -> Result<Picture, String> {
         let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format().map_err(|e| e.to_string())?;
+        let why = |e: ImageError| match e {
+            ImageError::Unsupported(_) => "认不出图片格式".to_owned(),
+            ImageError::Limits(_) => "图片太大".to_owned(),
+            ImageError::IoError(e) if e.kind() != ErrorKind::UnexpectedEof => e.to_string(),
+            _ => "内容不完整或已损坏".to_owned(),
+        };
         let mut limits = image::Limits::no_limits();
         limits.max_alloc = Some(MAX_BYTES);
         reader.limits(limits);
-        let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+        let mut decoder = reader.into_decoder().map_err(why)?;
         if decoder.total_bytes() > MAX_BYTES {
             let (w, h) = decoder.dimensions();
             return Err(format!("有 {w}×{h} 像素，太大了"));
         }
         // 手机照片靠这个标记摆正。
-        let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-        let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut image = DynamicImage::from_decoder(decoder).map_err(why)?;
         image.apply_orientation(orientation);
         Ok(Picture::new(image.into_rgba8()))
     }
@@ -135,8 +145,10 @@ impl Picture {
         self.levels.iter().rposition(|l| l.width as f32 >= shown_width - 0.5).unwrap_or(0)
     }
 
-    pub fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+    /// 返回显示区域的宽度是否变了：变了的话，界面上写的比例要更新。
+    pub fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
         let factor = window.scale_factor();
+        let resized = self.viewport.size.width != bounds.size.width;
         self.viewport = bounds;
         self.clamp(factor);
         // 换算成物理像素再取整，相邻两块共用同一条边，不会露出缝。
@@ -162,6 +174,7 @@ impl Picture {
                 }
             }
         }
+        resized
     }
 
     /// 离开这个文件时必须调用：只丢掉 `Arc` 不会释放显存。

@@ -15,8 +15,8 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable as _,
-    ImageSource, KeyContext, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ScrollEvent,
-    SharedString, SharedUri, Subscription, Task, Window, canvas,
+    ImageSource, ImgResourceLoader, KeyContext, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    Resource, Role, ScrollEvent, SharedString, SharedUri, Subscription, Task, Window, canvas,
     component::{
         Icon, Sizable as _, Theme,
         highlighter::HighlightTheme,
@@ -31,7 +31,15 @@ use gpui_kit::{
     px, relative, rems,
 };
 use satchel_core::FileInfo;
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, path::Path, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+    path::Path,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// 方向键一次滚动多少。
 const LINE: Pixels = px(40.);
@@ -53,11 +61,15 @@ enum View {
     Failed(String),
 }
 
+type Images = Arc<Mutex<HashSet<Arc<Path>>>>;
+
 struct MarkdownView {
     state: Entity<TextViewState>,
     text: Arc<str>,
     /// 内容更新后，等解析完再回到原来的位置。
     restore: Option<ListOffset>,
+    /// 显示过的内嵌图片，离开时要释放。
+    images: Images,
     _parsed: Subscription,
 }
 
@@ -171,7 +183,7 @@ impl Preview {
         }
         // 旧内容必须立刻撤下，不能等新内容读完。
         let hurried = matches!(self.view, View::Loading) && self.file.is_some();
-        self.clear(window);
+        self.clear(window, cx);
         self.options = Options::default();
         self.wrap = None;
         self.problem = None;
@@ -230,11 +242,9 @@ impl Preview {
     // ---- 载入 ----
 
     /// 撤下现在的内容。图片要从显存移除。
-    fn clear(&mut self, window: &mut Window) {
-        if let View::Picture(picture) = &self.view {
-            picture.borrow_mut().release(window);
-        }
-        self.view = View::Loading;
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.view, View::Loading);
+        self.release(old, window, cx);
         self.found = Found::Nothing;
         self.current = 0;
         self.notes.clear();
@@ -280,7 +290,7 @@ impl Preview {
         let old = std::mem::replace(&mut self.view, View::Loading);
         self.view = match (result, old) {
             (Err(e), old) => {
-                self.release(old, window);
+                self.release(old, window, cx);
                 View::Failed(e)
             }
             (Ok(content), old) => self.build(content, old, keep, window, cx),
@@ -294,9 +304,21 @@ impl Preview {
         cx.notify();
     }
 
-    fn release(&self, view: View, window: &mut Window) {
-        if let View::Picture(picture) = view {
-            picture.borrow_mut().release(window);
+    /// GPUI 不会自己释放图片：解码结果留在资源缓存里，纹理留在显存里。
+    fn release(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        match view {
+            View::Picture(picture) => picture.borrow_mut().release(window),
+            View::Markdown(md) => {
+                let paths = std::mem::take(&mut *md.images.lock().unwrap());
+                for path in paths {
+                    let resource = Resource::Path(path);
+                    if let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(&resource) {
+                        _ = window.drop_image(image);
+                    }
+                    cx.remove_asset::<ImgResourceLoader>(&resource);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -310,7 +332,7 @@ impl Preview {
                     View::Text(editor) if keep => Some(editor.read(cx).scroll_offset()),
                     _ => None,
                 };
-                self.release(old, window);
+                self.release(old, window, cx);
                 self.describe(&doc);
                 let wrap = self.wraps();
                 let whole = doc.omitted == 0;
@@ -333,21 +355,21 @@ impl Preview {
             Content::Markdown(doc) => {
                 self.describe(&doc);
                 let text: Arc<str> = doc.text.into();
-                let (state, restore) = match old {
+                let (state, images, restore) = match old {
                     View::Markdown(old) if keep => {
                         let top = old.state.read(cx).list_state().logical_scroll_top();
                         old.state.update(cx, |s, cx| s.set_text(&text, cx));
-                        (old.state, Some(top))
+                        (old.state, old.images, Some(top))
                     }
                     old => {
-                        self.release(old, window);
+                        self.release(old, window, cx);
                         let new =
                             |cx: &mut Context<_>| TextViewState::markdown(&text, cx).scrollable(true).selectable(true);
-                        (cx.new(new), None)
+                        (cx.new(new), Images::default(), None)
                     }
                 };
                 let _parsed = cx.observe(&state, Self::markdown_changed);
-                View::Markdown(MarkdownView { state, text, restore, _parsed })
+                View::Markdown(MarkdownView { state, text, restore, images, _parsed })
             }
             Content::Table(data) => {
                 self.encoding = data.encoding;
@@ -363,7 +385,7 @@ impl Preview {
                         View::Table(table)
                     }
                     old => {
-                        self.release(old, window);
+                        self.release(old, window, cx);
                         View::Table(
                             cx.new(|cx| {
                                 TableState::new(Sheet::new(data), window, cx).col_movable(false).sortable(false)
@@ -376,11 +398,11 @@ impl Preview {
                 if let (View::Picture(old), true) = (&old, keep) {
                     picture.adopt(&old.borrow());
                 }
-                self.release(old, window);
+                self.release(old, window, cx);
                 View::Picture(Rc::new(RefCell::new(picture)))
             }
             Content::Unavailable(reason) => {
-                self.release(old, window);
+                self.release(old, window, cx);
                 View::Unavailable(reason)
             }
         }
@@ -802,7 +824,7 @@ impl Preview {
                 .readonly(true)
                 .aria_label(file.name.clone())
                 .into_any_element(),
-            View::Markdown(md) => self.markdown(&md.state, file, cx).into_any_element(),
+            View::Markdown(md) => self.markdown(md, file, cx).into_any_element(),
             View::Table(table) => {
                 DataTable::new(table).accessibility_label(file.name.clone()).bordered(false).small().into_any_element()
             }
@@ -810,9 +832,10 @@ impl Preview {
         }
     }
 
-    fn markdown(&self, state: &Entity<TextViewState>, file: &FileInfo, cx: &App) -> impl IntoElement {
+    fn markdown(&self, md: &MarkdownView, file: &FileInfo, cx: &App) -> impl IntoElement {
         let c = colors(cx);
         let folder = file.path.parent().map(Path::to_owned).unwrap_or_default();
+        let images = md.images.clone();
         let theme = Theme::global(cx);
         let head = {
             let mut s = gpui_kit::StyleRefinement::default();
@@ -835,12 +858,12 @@ impl Preview {
         })
         .table_head(head);
         div().size_full().line_height(relative(1.5)).child(
-            TextView::new(state)
+            TextView::new(&md.state)
                 .size_full()
                 .scrollable(true)
                 .selectable(true)
                 .style(style)
-                .image_source(move |uri| image_source(&folder, uri))
+                .image_source(move |uri| image_source(&folder, uri, &images))
                 .on_link_click(|url, _, _, cx| {
                     // 文档可能来自别处，只放行网页和邮件链接。
                     if ["http://", "https://", "mailto:"].iter().any(|s| url.starts_with(s)) {
@@ -893,6 +916,7 @@ impl Preview {
             )
         });
         let paint = picture.clone();
+        let this = cx.entity_id();
         div()
             .size_full()
             .flex()
@@ -952,8 +976,15 @@ impl Preview {
                         }
                     }))
                     .child(
-                        canvas(|_, _, _| (), move |bounds, _, window, _| paint.borrow_mut().paint(bounds, window))
-                            .size_full(),
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                if paint.borrow_mut().paint(bounds, window) {
+                                    window.on_next_frame(move |_, cx| cx.notify(this));
+                                }
+                            },
+                        )
+                        .size_full(),
                     ),
             )
     }
@@ -1054,11 +1085,16 @@ impl Render for Preview {
     }
 }
 
-/// 文档里的图片：相对路径按文档所在目录找，网络图片不下载。
-fn image_source(folder: &Path, uri: &SharedUri) -> ImageSource {
+/// 文档里的图片：只认本机上的相对路径，不下载网络图片。
+fn image_source(folder: &Path, uri: &SharedUri, shown: &Images) -> ImageSource {
     let uri: &str = uri.as_ref();
-    let remote = uri.contains("://") || uri.starts_with("data:");
-    let path = if remote { Path::new("").to_owned() } else { folder.join(uri) };
+    let path = folder.join(uri);
+    let local = !uri.contains("://") && !uri.starts_with("data:") && Path::new(uri).is_relative();
+    if !local || !path.is_file() {
+        return ImageSource::from(Path::new("").to_owned());
+    }
+    let path: Arc<Path> = path.into();
+    shown.lock().unwrap().insert(path.clone());
     ImageSource::from(path)
 }
 
