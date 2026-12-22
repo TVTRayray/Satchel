@@ -1,8 +1,9 @@
-//! 配置文件：存放路径和五个权限开关。命令行只读它，由用户本人修改。
+//! 配置文件：存放路径、五个权限开关和外部软件。命令行只读它，由用户本人修改。
 
 use crate::error::{Error, IoContext, Result};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
 };
@@ -30,6 +31,8 @@ struct ConfigFile {
     root: String,
     #[serde(default)]
     permissions: Permissions,
+    #[serde(default)]
+    open_with: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,11 +40,18 @@ pub struct Config {
     pub path: PathBuf,
     pub root: PathBuf,
     pub permissions: Permissions,
+    /// 界面用哪个外部软件打开哪类文件：键是小写的扩展名或类型名，值是命令。
+    pub open_with: BTreeMap<String, String>,
 }
 
 impl Config {
+    /// 配置文件的位置，不管它在不在。
+    pub fn location() -> Result<PathBuf> {
+        Ok(xdg_dir("XDG_CONFIG_HOME", ".config")?.join("satchel/config.toml"))
+    }
+
     pub fn load() -> Result<Config> {
-        let path = xdg_dir("XDG_CONFIG_HOME", ".config")?.join("satchel/config.toml");
+        let path = Config::location()?;
         let text = match fs::read_to_string(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::ConfigMissing(path)),
             other => other.at("读取配置", &path)?,
@@ -59,7 +69,9 @@ impl Config {
                 file.root
             )));
         }
-        Ok(Config { path, root, permissions: file.permissions })
+        let open_with =
+            file.open_with.into_iter().map(|(k, v)| (k.trim_start_matches('.').to_lowercase(), v)).collect();
+        Ok(Config { path, root, permissions: file.permissions, open_with })
     }
 }
 

@@ -261,6 +261,23 @@ impl Layout {
         self.update_alerts(&format!(".alerts-{}.json", fsx::new_id()), |alerts| alerts.extend(fresh))
     }
 
+    /// 只看不取。
+    pub fn peek_alerts(&self) -> Vec<Alert> {
+        let mut out: Vec<Alert> = Vec::new();
+        for name in self.alert_files() {
+            let found = match fsx::read_json::<AlertFile>(&self.root.join(&name)) {
+                Ok(file) => file.unwrap_or_default().alerts,
+                Err(e) => vec![Alert::new("", format!("有提示没能读出，文件保留未动：{e}"))],
+            };
+            for alert in found {
+                if !out.contains(&alert) {
+                    out.push(alert);
+                }
+            }
+        }
+        out
+    }
+
     /// 取走 `wanted` 选中的，其余留下。读不了的文件保留原样，换成一条说明。调用方要持有锁。
     pub fn take_alerts(&self, wanted: impl Fn(&Alert) -> bool) -> Vec<Alert> {
         let mut out: Vec<Alert> = Vec::new();

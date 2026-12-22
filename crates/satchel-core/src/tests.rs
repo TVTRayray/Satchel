@@ -42,7 +42,12 @@ impl Fixture {
     }
 
     fn open(&self, caller: Caller, cwd: Option<&Path>) -> Result<Satchel> {
-        let config = Config { path: self.dir("config.toml"), root: self.dir("store"), permissions: self.permissions };
+        let config = Config {
+            path: self.dir("config.toml"),
+            root: self.dir("store"),
+            permissions: self.permissions,
+            open_with: Default::default(),
+        };
         Satchel::with_config(caller, config, &self.dir("index"), cwd)
     }
 
@@ -1516,4 +1521,77 @@ fn stored_file_as_a_source_gets_fitting_advice() {
     assert!(write.contains("satchel revert") && !write.contains("再存一次"), "{write}");
     let add = f.agent().add(Input::Path(&path), &NewFile::default()).unwrap_err().to_string();
     assert!(add.contains("satchel mv"), "{add}");
+}
+
+// ---- 给界面用的只读接口 ----
+
+#[test]
+fn overview_shows_everything_and_keeps_alerts_until_dismissed() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    f.add("run.log", "日志");
+    fs::create_dir_all(f.dir("store/乙方/接口/空任务")).unwrap();
+    fs::remove_file(f.disk("日志临时/run.log")).unwrap();
+
+    let human = f.human();
+    let seen = human.overview().unwrap();
+    assert_eq!(seen.projects.len(), 2);
+    assert_eq!(seen.files.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["a.md"]);
+    let tasks: Vec<String> = seen.tasks.iter().map(|(p, t)| format!("{p}/{t}")).collect();
+    assert_eq!(tasks, ["乙方/接口/空任务", "甲方/报表/日报"]);
+    assert_eq!(seen.alerts.len(), 1);
+    assert!(seen.alerts[0].path.ends_with("run.log"));
+
+    // 看过一遍不会消失；去掉时，期间新来的还在。
+    f.add("late.log", "日志");
+    fs::remove_file(f.disk("日志临时/late.log")).unwrap();
+    assert_eq!(human.overview().unwrap().alerts.len(), 2);
+    human.dismiss_alerts(&seen.alerts).unwrap();
+    let left = human.overview().unwrap().alerts;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].path.ends_with("late.log"));
+
+    // 五个开关不影响人，但 agent 要能跨项目才能用。
+    assert_eq!(code(f.agent().overview()), "permission_denied");
+}
+
+#[test]
+fn listed_files_open_without_a_scan_but_not_outside_the_store() {
+    let f = Fixture::new();
+    let file = f.add("a.md", "一");
+    let human = f.human();
+    let read = |file: &FileInfo| human.open_listed(file).and_then(|mut o| o.bytes()).map(|(b, _)| b);
+    assert_eq!(read(&file).unwrap(), "一".as_bytes());
+    // 占着锁也能打开。
+    let lock = fs::File::open(f.dir("store/.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(read(&file).unwrap(), "一".as_bytes());
+    drop(lock);
+
+    fs::write(f.dir("secret.md"), "外面").unwrap();
+    for path in ["secret.md", "store/甲方/报表/日报/../../../../secret.md", "store/甲方/报表/日报/.meta.json"]
+    {
+        assert_eq!(code(read(&FileInfo { path: f.dir(path), ..file.clone() })), "not_found", "{path}");
+    }
+    fs::rename(f.disk("工作文档"), f.dir("moved")).unwrap();
+    assert_eq!(code(read(&file)), "io");
+    symlink(f.dir("moved"), f.disk("工作文档")).unwrap();
+    assert_ne!(code(read(&file)), "ok");
+}
+
+#[test]
+fn filter_narrows_an_existing_list() {
+    let f = Fixture::new();
+    let file = f.add("日报说明.MD", "一");
+    let all = Filter::default();
+    assert!(all.accepts(&file));
+    let project = |name: &str| Scope::Project(name.parse().unwrap());
+    assert!(Filter { scope: project("甲方/报表"), ..all.clone() }.accepts(&file));
+    assert!(!Filter { scope: project("甲方/别的"), ..all.clone() }.accepts(&file));
+    assert!(Filter { usage: Some(Usage::Document), tags: vec!["报表".into()], ..all.clone() }.accepts(&file));
+    assert!(!Filter { usage: Some(Usage::Input), ..all.clone() }.accepts(&file));
+    assert!(!Filter { tags: vec!["报表".into(), "没有".into()], ..all.clone() }.accepts(&file));
+    assert!(Filter { name: Some("说明.md".into()), ..all.clone() }.accepts(&file));
+    assert!(Filter { since: Some(file.changed_at), ..all.clone() }.accepts(&file));
+    assert!(!Filter { until: Some(file.changed_at), ..all }.accepts(&file));
 }

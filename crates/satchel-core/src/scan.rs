@@ -29,13 +29,19 @@ pub(crate) struct Node {
 }
 
 /// 需要让人知道的情况。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
     /// 相对存放路径的位置，权限过滤靠它。
     pub path: String,
     pub message: String,
     /// 有文件因此看不到或可能丢失。任何命令都要当场提示，不只在查看状态时显示。
     pub urgent: bool,
+}
+
+impl From<Alert> for Warning {
+    fn from(alert: Alert) -> Warning {
+        Warning { path: alert.path, message: alert.message, urgent: true }
+    }
 }
 
 #[derive(Default)]

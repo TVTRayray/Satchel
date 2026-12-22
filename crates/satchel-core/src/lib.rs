@@ -19,8 +19,9 @@ mod tests;
 pub mod text;
 
 pub use api::{
-    Added, Caller, Changed, Destination, FileInfo, Filter, Hit, Input, NewFile, Opened, Projects, Registration,
-    Reindexed, Satchel, Scope, SearchResult, Status, Target, TrashEntry, TrashList, UnreadableTrash, Versions,
+    Added, Caller, Changed, Destination, FileInfo, Filter, Hit, Input, NewFile, Opened, Overview, Projects,
+    Registration, Reindexed, Satchel, Scope, SearchResult, Status, Target, TrashEntry, TrashList, UnreadableTrash,
+    Versions,
 };
 pub use config::{Config, Permissions};
 pub use error::{Error, Result};

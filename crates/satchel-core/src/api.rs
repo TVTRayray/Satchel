@@ -6,8 +6,10 @@ use crate::{
     fsx::{self, FORMAT, Staged, Stat},
     git,
     index::Index,
-    layout::{BrokenTrash, Entry, Layout, TrashItem, TrashRecord, VersionRecord, keeps_versions},
-    names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, StorePath, Usage, check_name, printable},
+    layout::{Alert, BrokenTrash, Entry, Layout, TrashItem, TrashRecord, VersionRecord, keeps_versions},
+    names::{
+        DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, StorePath, Usage, check_name, printable, shown,
+    },
     project::{BrokenProject, Project, Registry, RepoRef},
     scan::{self, EXTERNAL, Node, Snapshot, Warning},
     swap,
@@ -97,6 +99,26 @@ pub struct Filter {
     /// 按修改时间，含起点，不含终点。
     pub since: Option<Timestamp>,
     pub until: Option<Timestamp>,
+}
+
+impl Filter {
+    /// 文件是否符合这些条件。界面用它在已有的清单里筛选，与 [`Satchel::list`] 是同一套规则。
+    ///
+    /// 没有“当前项目”可比，所以 [`Scope::Current`] 与 [`Scope::All`] 在这里都不限制项目。
+    pub fn accepts(&self, file: &FileInfo) -> bool {
+        let in_scope = match &self.scope {
+            Scope::Project(p) => file.client == p.client && file.project == p.name,
+            Scope::Current | Scope::All => true,
+        };
+        in_scope
+            && self.client.as_ref().is_none_or(|c| &file.client == c)
+            && self.task.as_ref().is_none_or(|t| &file.task == t)
+            && self.usage.is_none_or(|u| file.usage == Some(u))
+            && self.tags.iter().all(|t| file.tags.contains(t))
+            && self.name.as_ref().is_none_or(|q| file.name.to_lowercase().contains(&q.to_lowercase()))
+            && self.since.is_none_or(|t| file.changed_at >= t)
+            && self.until.is_none_or(|t| file.changed_at < t)
+    }
 }
 
 pub enum Input<'a> {
@@ -272,6 +294,23 @@ pub struct Status {
     pub broken_projects: Vec<BrokenProject>,
     pub unreadable_trash: Vec<UnreadableTrash>,
     pub warnings: Vec<Warning>,
+}
+
+/// 一次扫描得到的全部内容，界面用它显示导航和列表。
+#[derive(Debug)]
+pub struct Overview {
+    pub root: PathBuf,
+    pub projects: Vec<Project>,
+    pub broken_projects: Vec<BrokenProject>,
+    /// 全部任务，含空的。
+    pub tasks: Vec<(ProjectName, String)>,
+    /// 最近修改的在前。
+    pub files: Vec<FileInfo>,
+    pub unreadable_trash: Vec<UnreadableTrash>,
+    /// 每次扫描都会重新发现的情况，问题解决后自己消失。
+    pub warnings: Vec<Warning>,
+    /// 只发生一次的事。这里只是看，仍留在磁盘上，用户看过后用 [`Satchel::dismiss_alerts`] 去掉。
+    pub alerts: Vec<Warning>,
 }
 
 /// 只统计有权看到的范围。
@@ -459,9 +498,21 @@ impl Satchel {
         if self.check_switch(Action::View).is_ok() && self.layout.has_alerts() {
             let _lock = self.layout.lock()?;
             let taken = self.layout.take_alerts(|a| self.can_view_path(&a.path));
-            out.extend(taken.into_iter().map(|a| Warning { path: a.path, message: a.message, urgent: true }));
+            out.extend(taken.into_iter().map(Warning::from));
         }
         Ok(out)
+    }
+
+    /// 去掉用户已经看过的提示；没看过的仍留在磁盘上。
+    pub fn dismiss_alerts(&self, seen: &[Warning]) -> Result<()> {
+        self.check_switch(Action::View)?;
+        if !self.layout.has_alerts() {
+            return Ok(());
+        }
+        let _lock = self.layout.lock()?;
+        let wanted = |a: &Alert| self.can_view_path(&a.path) && seen.contains(&Warning::from(a.clone()));
+        self.layout.take_alerts(wanted);
+        Ok(())
     }
 
     fn visible_warnings(&self, warnings: Vec<Warning>) -> Vec<Warning> {
@@ -642,32 +693,46 @@ impl Satchel {
         }
     }
 
-    fn select<'a>(&self, session: &'a Session, only: Option<&ProjectName>, filter: &Filter) -> Vec<&'a Node> {
-        let name = filter.name.as_ref().map(|n| n.to_lowercase());
-        let mut nodes: Vec<&Node> = session
-            .snap
-            .nodes
-            .values()
-            .filter(|n| {
-                only.is_none_or(|p| &n.path.project == p)
-                    && filter.client.as_ref().is_none_or(|c| &n.path.project.client == c)
-                    && filter.task.as_ref().is_none_or(|t| &n.path.task == t)
-                    && filter.usage.is_none_or(|u| n.path.usage() == Some(u))
-                    && filter.tags.iter().all(|t| n.entry.tags.contains(t))
-                    && name.as_ref().is_none_or(|q| n.path.name().to_lowercase().contains(q))
-                    && filter.since.is_none_or(|t| n.entry.changed_at >= t)
-                    && filter.until.is_none_or(|t| n.entry.changed_at < t)
-            })
-            .collect();
-        nodes.sort_by_key(|n| std::cmp::Reverse(n.entry.changed_at));
-        nodes
+    /// 最近修改的在前。
+    fn select<'a>(
+        &self,
+        session: &'a Session,
+        only: Option<&ProjectName>,
+        filter: &Filter,
+    ) -> Vec<(&'a Node, FileInfo)> {
+        let nodes = session.snap.nodes.values().filter(|n| only.is_none_or(|p| &n.path.project == p));
+        let mut found: Vec<_> = nodes.map(|n| (n, self.info(n))).filter(|(_, file)| filter.accepts(file)).collect();
+        found.sort_by_key(|(_, file)| std::cmp::Reverse(file.changed_at));
+        found
     }
 
     /// 最近修改的在前。
     pub fn list(&self, filter: &Filter) -> Result<Vec<FileInfo>> {
         let only = self.check_scope(&filter.scope)?;
         let session = self.begin()?;
-        Ok(self.select(&session, only.as_ref(), filter).into_iter().map(|n| self.info(n)).collect())
+        Ok(self.select(&session, only.as_ref(), filter).into_iter().map(|(_, file)| file).collect())
+    }
+
+    /// 全部项目、任务、文件和提示，只扫描一次。要能看所有项目才能用。
+    pub fn overview(&self) -> Result<Overview> {
+        self.check_scope(&Scope::All)?;
+        let session = self.begin()?;
+        let Registry { projects, broken } = Registry::load(&self.layout)?;
+        let tasks = session.snap.tasks.iter().filter_map(|key| {
+            let mut parts = key.splitn(3, '/');
+            let project = ProjectName { client: parts.next()?.into(), name: parts.next()?.into() };
+            Some((project, parts.next()?.to_owned()))
+        });
+        Ok(Overview {
+            root: self.layout.root.clone(),
+            projects,
+            broken_projects: broken,
+            tasks: tasks.collect(),
+            files: self.select(&session, None, &Filter::default()).into_iter().map(|(_, file)| file).collect(),
+            unreadable_trash: self.visible_broken(self.layout.trash()?.1, None),
+            warnings: session.snap.warnings,
+            alerts: self.layout.peek_alerts().into_iter().map(Warning::from).collect(),
+        })
     }
 
     /// 每个词都要出现在文件名、标签或内容里（不必在同一处）。词内的空格按原样匹配。
@@ -683,13 +748,13 @@ impl Satchel {
         let mut nodes = self.select(&session, only.as_ref(), filter);
         let partially_indexed = nodes
             .iter()
-            .filter(|n| row_of(n).is_some_and(|r| r.partial))
-            .map(|n| self.layout.root.join(n.path.to_string()))
+            .filter(|(n, _)| row_of(n).is_some_and(|r| r.partial))
+            .map(|(_, file)| file.path.clone())
             .collect();
         for term in &terms {
             let lower = term.to_lowercase();
             let in_text: HashSet<i64> = session.index.matching(term)?.into_iter().collect();
-            nodes.retain(|n| {
+            nodes.retain(|(n, _)| {
                 n.path.name().to_lowercase().contains(&lower)
                     || n.entry.tags.iter().any(|t| t.to_lowercase().contains(&lower))
                     || row_of(n).is_some_and(|r| in_text.contains(&r.rowid))
@@ -697,10 +762,10 @@ impl Satchel {
         }
         let total = nodes.len();
         let mut hits = Vec::new();
-        for node in nodes.into_iter().take(limit) {
+        for (node, file) in nodes.into_iter().take(limit) {
             let body = row_of(node).map(|r| session.index.text(r.rowid)).transpose()?.flatten();
             let lines = body.map(|b| matching_lines(&b, &terms)).unwrap_or_default();
-            hits.push(Hit { file: self.info(node), lines });
+            hits.push(Hit { file, lines });
         }
         Ok(SearchResult { total, hits, partially_indexed })
     }
@@ -731,6 +796,22 @@ impl Satchel {
         };
         let size = handle.metadata().at("读取", &file.path)?.len();
         Ok(Opened { file, handle, size })
+    }
+
+    /// 直接打开清单里的一个文件，不加锁也不扫描，用于在界面里快速切换。
+    ///
+    /// 内容可能比 `file` 新；文件已被移走时报错，重新取一次清单即可。
+    pub fn open_listed(&self, file: &FileInfo) -> Result<Opened> {
+        let project = ProjectName { client: file.client.clone(), name: file.project.clone() };
+        self.authorize(Action::View, &project)?;
+        let task = self.layout.root.join(&file.client).join(&file.project).join(&file.task);
+        let rest = file.path.strip_prefix(&task).ok().and_then(Path::to_str);
+        let rest = rest.filter(|r| !r.is_empty() && r.split('/').all(|part| !part.starts_with('.')));
+        let rest = rest.ok_or_else(|| Error::NotFound(format!("{} 不在存放路径里", shown(&file.path))))?;
+        let abs = self.layout.locate(&StorePath { project, task: file.task.clone(), rest: rest.into() }, false)?;
+        let handle = fsx::open_plain(&abs).at("读取", &abs)?;
+        let size = handle.metadata().at("读取", &abs)?.len();
+        Ok(Opened { file: file.clone(), handle, size })
     }
 
     pub fn versions(&self, target: &Target) -> Result<Versions> {

@@ -706,7 +706,8 @@ fn configuration_problems_are_explained() {
     assert!(message.contains(config.to_str().unwrap()) && message.contains("cross_project = false"), "{message}");
     // 照提示做就能用：~ 指向 HOME。
     fs::create_dir(env.dir("home/satchel")).unwrap();
-    fs::write(&config, "root = \"~/satchel\"\n").unwrap();
+    // 给界面用的 [open_with] 不影响命令行。
+    fs::write(&config, "root = \"~/satchel\"\n[open_with]\nsql = \"kate\"\n").unwrap();
     env.ok("code", &["project", "register"]);
     assert!(env.dir("home/satchel/个人/code/.project.json").exists());
 }
