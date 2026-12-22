@@ -225,10 +225,15 @@ impl Preview {
     }
 
     pub fn focus_body(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_target(cx), cx);
+    }
+
+    /// 编辑器和表格自己接收焦点，其余的由外层接。
+    fn focus_target(&self, cx: &App) -> FocusHandle {
         match &self.view {
-            View::Text(editor) if !self.show_info => editor.update(cx, |e, cx| e.focus(window, cx)),
-            View::Table(table) if !self.show_info => window.focus(&table.focus_handle(cx), cx),
-            _ => window.focus(&self.body, cx),
+            View::Text(editor) if !self.show_info => editor.focus_handle(cx),
+            View::Table(table) if !self.show_info => table.focus_handle(cx),
+            _ => self.body.clone(),
         }
     }
 
@@ -287,6 +292,7 @@ impl Preview {
 
     fn loaded(&mut self, result: Result<Content, String>, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let generation = self.generation;
+        let focused = self.focus_target(cx).contains_focused(window, cx);
         let old = std::mem::replace(&mut self.view, View::Loading);
         self.view = match (result, old) {
             (Err(e), old) => {
@@ -297,8 +303,14 @@ impl Preview {
         };
         self.generation = generation;
         trace::ready(&self.notes);
-        // Markdown 要等解析完才能查找。
-        if self.finding && !matches!(self.view, View::Markdown(_)) {
+        // 内容换了一种控件时，焦点跟过去，不然键盘就没反应了。
+        if focused {
+            self.focus_body(window, cx);
+        }
+        if let View::Markdown(md) = &self.view {
+            // 很小的文档建好时就解析完了，不会再有通知。
+            self.markdown_changed(md.state.clone(), cx);
+        } else if self.finding {
             self.search(!keep, cx);
         }
         cx.notify();
@@ -466,6 +478,24 @@ impl Preview {
         if self.finding && stale {
             self.search(false, cx);
         }
+    }
+
+    /// 现在显示的文字，还没读完时为空。
+    #[cfg(test)]
+    pub fn shown(&self, cx: &App) -> Option<String> {
+        match &self.view {
+            View::Text(editor) => Some(editor.read(cx).value().to_string()),
+            View::Markdown(md) => Some(md.state.read(cx).rendered_text().as_str().to_owned()),
+            View::Table(table) => Some(table.read(cx).delegate().data.cell(1, 0).to_owned()),
+            View::Unavailable(reason) | View::Failed(reason) => Some(reason.clone()),
+            View::Picture(_) => Some("图片".into()),
+            View::Loading => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn editor(&self) -> Option<Entity<EditorState>> {
+        if let View::Text(editor) = &self.view { Some(editor.clone()) } else { None }
     }
 
     // ---- 查找 ----
@@ -1045,12 +1075,8 @@ impl Render for Preview {
         context.add("PreviewBody");
         let body =
             if self.show_info { self.info(&file, cx).into_any_element() } else { self.content(&file, window, cx) };
-        // 编辑器和表格自己接收焦点，其余的由外层接。
-        let (own_focus, focus) = match &self.view {
-            View::Text(editor) if !self.show_info => (true, editor.focus_handle(cx)),
-            View::Table(table) if !self.show_info => (true, table.focus_handle(cx)),
-            _ => (false, self.body.clone()),
-        };
+        let focus = self.focus_target(cx);
+        let own_focus = focus != self.body;
         base.child(self.header(&file, cx))
             .child(self.tabs(&file, cx))
             .when(self.finding && self.searchable(), |d| d.child(self.find_bar(cx)))

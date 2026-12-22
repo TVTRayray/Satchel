@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Pixels, Role, ScrollHandle,
-    ScrollStrategy, SharedString, Stateful, Subscription, Task, Window,
+    ScrollStrategy, SharedString, Subscription, Task, Window,
     assets::IconName,
     component::{
         Sizable as _, VirtualListScrollHandle,
@@ -61,7 +61,7 @@ pub struct Shell {
     selected: Option<String>,
     /// 刚才还选中、现在已经不在的文件。
     gone: Option<String>,
-    preview: Entity<Preview>,
+    pub preview: Entity<Preview>,
 
     /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
     once: Vec<Warning>,
@@ -557,15 +557,11 @@ impl Shell {
                 .child(icon(IconName::Bell, cx).text_color(c.ink).mt(px(4.)))
                 .child(
                     div()
-                        .id("notices")
-                        .role(Role::Alert)
-                        .aria_label(label)
-                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .max_h(px(140.))
                         .overflow_y_scrollbar()
-                        .children(lines),
+                        .child(div().id("notices").role(Role::Alert).aria_label(label).children(lines).test_support()),
                 )
                 .child(action),
         )
@@ -832,7 +828,12 @@ impl Shell {
             .into_any_element()
     }
 
-    fn visible_rows(&mut self, range: Range<usize>, show_source: bool, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    fn visible_rows(
+        &mut self,
+        range: Range<usize>,
+        show_source: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<impl IntoElement + use<>> {
         let c = colors(cx);
         let this_year = jiff::Zoned::now().year();
         let terms = &self.listing.terms;
@@ -896,10 +897,15 @@ impl Shell {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.list_focus, cx);
                         this.select(Some(i), window, cx);
-                        this.detail_open = true;
+                        if window.viewport_size().width <= NARROW {
+                            this.open_detail(window, cx);
+                        } else {
+                            window.focus(&this.list_focus, cx);
+                            this.detail_open = true;
+                        }
                     }))
+                    .test_support()
             })
             .collect()
     }
@@ -934,7 +940,8 @@ impl Shell {
         } else {
             blank("这里还没有文件", "用命令行存入后会自动出现：", cx).child(command("satchel add 文件路径", cx))
         };
-        div().id("no-rows").test_support().track_focus(&self.list_focus).flex_1().overflow_y_scrollbar().child(body)
+        let body = body.id("no-rows").test_support();
+        div().track_focus(&self.list_focus).flex_1().overflow_y_scrollbar().child(body)
     }
 
     fn footer(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1013,15 +1020,12 @@ impl Shell {
                 .child(div().text_color(c.muted).child("恢复后这里会自动刷新，资料没有被改动。")),
         };
         div()
-            .id("obstacle")
-            .role(Role::Alert)
-            .test_support()
             .track_focus(&self.list_focus)
             .size_full()
             .overflow_y_scrollbar()
             .px(px(40.))
             .py(px(32.))
-            .child(body.child(retry))
+            .child(body.child(retry).id("obstacle").role(Role::Alert).test_support())
     }
 }
 

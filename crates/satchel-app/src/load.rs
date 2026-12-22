@@ -22,7 +22,7 @@ pub const SMALL_TEXT: usize = 200 * 1024;
 /// 一行最多显示多少个字。
 const LINE_LIMIT: usize = 10_000;
 /// 省略处的标记。不含空格和常见字符，免得多算查找的匹配数。
-const GAP: &str = "⋯⋯⋯";
+pub const GAP: &str = "⋯⋯⋯";
 
 /// 手动切换编码时的选项。
 pub const ENCODINGS: [&str; 4] = ["UTF-8", "GBK", "Big5", "UTF-16LE"];
