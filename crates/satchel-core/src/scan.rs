@@ -1,0 +1,440 @@
+//! 让记录与磁盘一致。每次操作前都会运行一遍，外部软件的改动、改名、删除和新文件都在这里收进来。
+//!
+//! 写入顺序固定为：内容副本 → 版本记录与回收站 → `.meta.json` → 索引。
+//! 在任何一步中断，下次扫描都能从剩下的信息接着做完，重复执行也不会多出版本。
+
+use crate::{
+    error::{Error, IoContext, Result},
+    fsx::{self, FORMAT, Stat},
+    index::{Index, Row},
+    layout::{Entry, Layout, TaskMeta, TrashRecord, keeps_versions},
+    names::StorePath,
+};
+use jiff::Timestamp;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs, io,
+};
+
+/// 不经 Satchel 的改动记在这个名下。
+pub const EXTERNAL: &str = "外部";
+
+#[derive(Debug, Clone)]
+pub(crate) struct Node {
+    pub path: StorePath,
+    pub entry: Entry,
+    pub stat: Stat,
+    /// 哈希与 `stat` 是否可靠地对应；不可靠时下次扫描重新算。
+    pub settled: bool,
+}
+
+/// 扫描中需要让人知道的情况。
+#[derive(Debug, Clone)]
+pub struct Warning {
+    /// 相对存放路径的位置，权限过滤靠它。
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    pub nodes: BTreeMap<String, Node>,
+    /// 目录暂时读不了，里面的文件状态不明；记录原样保留。
+    unreadable: BTreeMap<String, Entry>,
+    /// 全部任务目录，含空的。
+    pub tasks: BTreeSet<String>,
+    pub warnings: Vec<Warning>,
+}
+
+impl Snapshot {
+    /// 由内存中的状态重写一个任务的 `.meta.json`。
+    pub fn write_meta(&self, layout: &Layout, task_key: &str) -> Result<()> {
+        let prefix = format!("{task_key}/");
+        let live = self.nodes.iter().map(|(path, node)| (path, &node.entry));
+        let files: BTreeMap<String, Entry> = live
+            .chain(&self.unreadable)
+            .filter_map(|(path, entry)| Some((path.strip_prefix(&prefix)?.to_owned(), entry.clone())))
+            .collect();
+        let path = layout.meta_path(task_key);
+        if files.is_empty() && !path.exists() {
+            return Ok(());
+        }
+        fsx::write_json(&layout.tmp(), &path, &TaskMeta { format: FORMAT, files })
+    }
+
+    fn warn(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.warnings.push(Warning { path: path.into(), message: message.into() });
+    }
+}
+
+struct Walk<'a> {
+    layout: &'a Layout,
+    files: BTreeMap<String, (StorePath, Stat)>,
+    metas: BTreeMap<String, Entry>,
+    /// 读不了的目录。
+    blocked: Vec<String>,
+    dirty: BTreeSet<String>,
+    snap: Snapshot,
+}
+
+impl Walk<'_> {
+    /// `rel` 的层级：0 存放路径，1 客户，2 项目，3 任务，更深是任务里的子目录。
+    fn dir(&mut self, rel: &str, depth: usize) -> Result<()> {
+        let abs = self.layout.root.join(rel);
+        let entries = match fs::read_dir(&abs) {
+            // 根目录读不了时整个操作都不能继续。
+            Err(e) if depth == 0 => return Err(e).at("读取存放路径", &abs),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                self.block(rel, &e);
+                return Ok(());
+            }
+            Ok(entries) => entries,
+        };
+        if depth == 3 {
+            self.snap.tasks.insert(rel.to_owned());
+            self.meta(rel)?;
+        }
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.block(rel, &e);
+                    return Ok(());
+                }
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                let lossy = entry.file_name().to_string_lossy().into_owned();
+                self.snap.warn(join(rel, &lossy), "文件名不是 UTF-8，没有收录；改名后会自动收录");
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = join(rel, &name);
+            let meta = match fs::symlink_metadata(self.layout.root.join(&path)) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    self.block(&path, &e);
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                self.dir(&path, depth + 1)?;
+            } else if meta.is_symlink() {
+                self.snap.warn(path, "是符号链接，没有收录");
+            } else if !meta.is_file() {
+                self.snap.warn(path, "不是普通文件，没有收录");
+            } else if let Some(parsed) = StorePath::parse(&path) {
+                self.files.insert(path, (parsed, Stat::from(&meta)));
+            } else {
+                self.snap.warn(path, "不在任何任务目录里，没有收录；请移到“客户/项目/任务/用途”下");
+            }
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, rel: &str, error: &io::Error) {
+        self.snap.warn(rel, format!("读取失败，保留原有记录：{error}"));
+        self.blocked.push(rel.to_owned());
+    }
+
+    fn meta(&mut self, task_key: &str) -> Result<()> {
+        let path = self.layout.meta_path(task_key);
+        let meta = match fsx::read_json::<TaskMeta>(&path) {
+            Err(Error::Corrupt(message)) => {
+                let aside = fsx::set_aside(&path)?;
+                self.snap.warn(task_key, format!("{message}。已另存为 {}，并尽量从索引恢复", aside.display()));
+                self.dirty.insert(task_key.to_owned());
+                return Ok(());
+            }
+            Err(e) => {
+                // 没有这份记录就不知道哪些是新文件，不能继续改写。
+                return Err(e);
+            }
+            Ok(meta) => meta,
+        };
+        for (rest, mut entry) in meta.into_iter().flat_map(|m| m.files) {
+            let path = format!("{task_key}/{rest}");
+            if StorePath::parse(&path).is_none() || !fsx::valid_hash(&entry.hash) {
+                self.dirty.insert(task_key.to_owned());
+                continue;
+            }
+            if !fsx::valid_id(&entry.id) {
+                entry.id = fsx::new_id();
+                self.dirty.insert(task_key.to_owned());
+            }
+            self.metas.insert(path, entry);
+        }
+        Ok(())
+    }
+}
+
+fn join(rel: &str, name: &str) -> String {
+    if rel.is_empty() { name.to_owned() } else { format!("{rel}/{name}") }
+}
+
+struct Captured {
+    hash: String,
+    size: u64,
+    stat: Stat,
+    settled: bool,
+}
+
+/// 算哈希，并保证留有一份基线。
+fn capture(layout: &Layout, path: &StorePath) -> Result<Captured> {
+    let abs = layout.locate(path, false)?;
+    let mut file = fsx::open_plain(&abs).at("读取", &abs)?;
+    let stat = Stat::from(&file.metadata().at("读取", &abs)?);
+    // 必须在读内容之前判断：之后同一时间刻度内的改动从 stat 上看不出来。
+    let settled = stat.settled();
+    let (mut hash, mut size) = fsx::hash_copy(&mut file, &mut io::sink()).at("读取", &abs)?;
+    if keeps_versions(path.name(), size) && !layout.has_object(&hash, size) {
+        let staged = fsx::stage(&layout.tmp(), &mut fsx::open_plain(&abs).at("读取", &abs)?)?;
+        layout.keep_object(&staged)?;
+        // 两次读取之间又变了的话，以真正留下来的那份为准。
+        (hash, size) = (staged.hash.clone(), staged.size);
+    }
+    Ok(Captured { hash, size, stat, settled })
+}
+
+fn mtime(stat: &Stat) -> Timestamp {
+    Timestamp::from_nanosecond(stat.mtime_ns.into()).unwrap_or_else(|_| Timestamp::now())
+}
+
+pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
+    let mut walk = Walk {
+        layout,
+        files: BTreeMap::new(),
+        metas: BTreeMap::new(),
+        blocked: Vec::new(),
+        dirty: BTreeSet::new(),
+        snap: Snapshot::default(),
+    };
+    walk.dir("", 0)?;
+    let Walk { files, metas, blocked, mut dirty, mut snap, .. } = walk;
+    let rows = index.rows()?;
+    let mut known = merge_known(metas, &rows, &files, &mut dirty);
+
+    // 目录暂时读不了，不等于文件被删了。
+    let is_blocked = |path: &str| {
+        blocked.iter().any(|b| path == b || path.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    };
+    let hidden: Vec<String> = known.keys().filter(|p| !files.contains_key(*p) && is_blocked(p)).cloned().collect();
+    for path in hidden {
+        if let Some(entry) = known.remove(&path) {
+            snap.unreadable.insert(path, entry);
+        }
+    }
+
+    let mut fresh = Vec::new();
+    for (key, (path, stat)) in files {
+        let Some(mut entry) = known.remove(&key) else {
+            fresh.push((key, path));
+            continue;
+        };
+        let unchanged = rows.get(&key).is_some_and(|r| r.stat == Some(stat) && r.entry.hash == entry.hash);
+        let (mut stat, mut settled) = (stat, true);
+        if !unchanged {
+            match capture(layout, &path) {
+                Ok(now) => {
+                    if now.hash != entry.hash {
+                        supersede(layout, &path, &mut entry, &now)?;
+                        dirty.insert(path.task_key());
+                    }
+                    (stat, settled) = (now.stat, now.settled);
+                }
+                Err(Error::Io { source, .. }) => {
+                    snap.warn(&key, format!("读取失败，保留原有记录：{source}"));
+                    snap.unreadable.insert(key, entry);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        snap.nodes.insert(key, Node { path, entry, stat, settled });
+    }
+
+    let live = snap.nodes.values().map(|n| &n.entry);
+    let mut alive: HashSet<String> = live.chain(snap.unreadable.values()).map(|e| e.id.clone()).collect();
+
+    // 剩下的 known 是记录里有、磁盘上没有的；fresh 正相反。先把两边能对上的认作改名。
+    let mut missing = known;
+    let mut reclaimed = Vec::new();
+    let mut trash = Vec::new();
+    if !missing.is_empty() || !fresh.is_empty() {
+        let (items, broken) = layout.trash()?;
+        trash = items;
+        for path in broken {
+            snap.warn(".trash", format!("回收站条目 {} 读不出来", path.display()));
+        }
+    }
+    for (key, path) in fresh {
+        let now = match capture(layout, &path) {
+            Ok(now) => now,
+            Err(Error::Io { source, .. }) => {
+                snap.warn(key, format!("读取失败，暂未收录：{source}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut entry = if let Some(from) = renamed_from(&missing, &path, &now) {
+            let entry = missing.remove(&from).expect("刚从这里找到");
+            dirty.insert(StorePath::parse(&from).expect("读入时检查过").task_key());
+            entry
+        } else if let Some(item) = trash.iter().find(|t| {
+            // 外部删掉后又放回来，或从回收站恢复到一半被中断。
+            t.record.path == key && (t.record.external || !t.present) && !reclaimed.contains(&t.id)
+        }) {
+            reclaimed.push(item.id.clone());
+            item.record.entry.clone()
+        } else {
+            Entry {
+                id: fsx::new_id(),
+                tags: Vec::new(),
+                source: EXTERNAL.into(),
+                added_at: Timestamp::now(),
+                changed_at: mtime(&now.stat),
+                changed_by: EXTERNAL.into(),
+                hash: now.hash.clone(),
+                size: now.size,
+            }
+        };
+        if alive.contains(&entry.id) {
+            entry.id = fsx::new_id();
+        }
+        alive.insert(entry.id.clone());
+        if entry.hash != now.hash {
+            supersede(layout, &path, &mut entry, &now)?;
+        }
+        dirty.insert(path.task_key());
+        snap.nodes.insert(key, Node { path, entry, stat: now.stat, settled: now.settled });
+    }
+
+    for (key, entry) in missing {
+        let path = StorePath::parse(&key).expect("读入时检查过");
+        dirty.insert(path.task_key());
+        // 改名或删除做到一半被中断：文件已经在新位置或回收站里。
+        if alive.contains(&entry.id) || trash.iter().any(|t| t.present && t.record.entry.id == entry.id) {
+            continue;
+        }
+        if keeps_versions(path.name(), entry.size) && layout.has_object(&entry.hash, entry.size) {
+            let record = TrashRecord {
+                format: FORMAT,
+                path: key.clone(),
+                entry,
+                deleted_at: Timestamp::now(),
+                deleted_by: EXTERNAL.into(),
+                external: true,
+            };
+            match layout.trash_object(&record, path.name()) {
+                Ok(()) => snap.warn(key, "已被外部删除，内容放进了回收站"),
+                Err(e) => snap.warn(key, format!("已被外部删除，且无法补存到回收站：{e}")),
+            }
+        } else {
+            snap.warn(key, "已被外部删除；日志和大文件不留副本，无法恢复");
+        }
+    }
+
+    for task_key in &dirty {
+        // 整个任务目录都没了，就没有地方也没有必要写。
+        if snap.tasks.contains(task_key) {
+            snap.write_meta(layout, task_key)?;
+        }
+    }
+    sync_index(layout, index, &snap, &rows)?;
+    for id in &reclaimed {
+        layout.remove_trash_dir(id);
+    }
+    // 删除刚写完记录就中断，文件其实还在原处。
+    for item in trash.iter().filter(|t| !t.present && alive.contains(&t.record.entry.id)) {
+        layout.remove_trash_dir(&item.id);
+    }
+    Ok(snap)
+}
+
+/// 合并 `.meta.json` 与索引里的记录，并保证编号不重复。`.meta.json` 优先；
+/// 索引只补 `.meta.json` 丢失的部分（例如整个任务目录被删或文件损坏）。
+fn merge_known(
+    metas: BTreeMap<String, Entry>,
+    rows: &HashMap<String, Row>,
+    files: &BTreeMap<String, (StorePath, Stat)>,
+    dirty: &mut BTreeSet<String>,
+) -> BTreeMap<String, Entry> {
+    let mut by_id: HashMap<&str, Vec<&String>> = HashMap::new();
+    for (path, entry) in &metas {
+        by_id.entry(&entry.id).or_default().push(path);
+    }
+    // 编号重复：用户复制了整个任务目录，或移动做到一半。原来那份保留编号，其余换新的。
+    let mut losers = HashSet::new();
+    for (id, paths) in by_id.iter().filter(|(_, paths)| paths.len() > 1) {
+        let rank =
+            |p: &&&String| (!files.contains_key(**p), rows.get(**p).is_none_or(|r| r.entry.id != *id), (**p).clone());
+        let keeper = paths.iter().min_by_key(rank).expect("至少两个");
+        losers.extend(paths.iter().filter(|p| *p != keeper).map(|p| (*p).clone()));
+    }
+    let ids: HashSet<String> = by_id.keys().map(|id| id.to_string()).collect();
+    let mut known = BTreeMap::new();
+    for (path, mut entry) in metas {
+        if losers.contains(&path) {
+            dirty.insert(StorePath::parse(&path).expect("读入时检查过").task_key());
+            if !files.contains_key(&path) {
+                continue;
+            }
+            entry.id = fsx::new_id();
+        }
+        known.insert(path, entry);
+    }
+    for (path, row) in rows {
+        if ids.contains(&row.entry.id) || known.contains_key(path) {
+            continue;
+        }
+        if let Some(parsed) = StorePath::parse(path) {
+            dirty.insert(parsed.task_key());
+            known.insert(path.clone(), row.entry.clone());
+        }
+    }
+    known
+}
+
+/// 内容相同才算改名。空文件内容都一样，还要求文件名相同。
+fn renamed_from(missing: &BTreeMap<String, Entry>, path: &StorePath, now: &Captured) -> Option<String> {
+    missing
+        .iter()
+        .filter(|(_, entry)| entry.hash == now.hash)
+        .filter_map(|(key, _)| Some((key, StorePath::parse(key)?)))
+        .filter(|(_, old)| now.size > 0 || old.name() == path.name())
+        .min_by_key(|(_, old)| (old.name() != path.name(), old.task_key() != path.task_key()))
+        .map(|(key, _)| key.clone())
+}
+
+fn supersede(layout: &Layout, path: &StorePath, entry: &mut Entry, now: &Captured) -> Result<()> {
+    layout.add_version(path.name(), entry, Timestamp::now())?;
+    entry.hash = now.hash.clone();
+    entry.size = now.size;
+    entry.changed_at = mtime(&now.stat);
+    entry.changed_by = EXTERNAL.into();
+    Ok(())
+}
+
+fn sync_index(layout: &Layout, index: &Index, snap: &Snapshot, rows: &HashMap<String, Row>) -> Result<()> {
+    let gone: Vec<&String> =
+        rows.keys().filter(|p| !snap.nodes.contains_key(*p) && !snap.unreadable.contains_key(*p)).collect();
+    let stale: Vec<(&String, &Node)> = snap
+        .nodes
+        .iter()
+        .filter(|(path, node)| !rows.get(*path).is_some_and(|r| r.stat == Some(node.stat) && r.entry == node.entry))
+        .collect();
+    if gone.is_empty() && stale.is_empty() {
+        return Ok(());
+    }
+    index.begin()?;
+    for path in gone {
+        index.remove(path)?;
+    }
+    for (path, node) in stale {
+        index.put(node, &layout.root.join(path))?;
+    }
+    index.commit()
+}

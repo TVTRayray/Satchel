@@ -1,0 +1,382 @@
+//! 存放路径的磁盘结构：初始化、锁、基线与旧版本、回收站。
+//!
+//! ```text
+//! <root>/
+//!   .satchel.json              标记这是 Satchel 的存放目录
+//!   .lock  .tmp/               进程锁；写到一半的文件
+//!   .versions/objects/ab/<哈希>  每份内容存一次：既是当前内容的基线，也是旧版本
+//!   .versions/files/<编号>.json 每个文件的版本记录
+//!   .trash/<编号>/entry.json, file/<文件名>
+//!   <客户>/<项目>/.project.json  项目登记
+//!   <客户>/<项目>/<任务>/.meta.json
+//! ```
+
+use crate::{
+    error::{Error, IoContext, Result},
+    fsx::{self, FORMAT, Staged},
+    git,
+    names::{ProjectName, StorePath, is_log},
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions, Permissions, TryLockError},
+    io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+/// 超过这个大小的文件不留版本。
+pub const VERSION_SIZE_LIMIT: u64 = 50 * 1024 * 1024;
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn keeps_versions(name: &str, size: u64) -> bool {
+    size <= VERSION_SIZE_LIMIT && !is_log(name)
+}
+
+/// `.meta.json` 里每个文件的附加信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    pub id: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 谁存入的。
+    pub source: String,
+    pub added_at: Timestamp,
+    pub changed_at: Timestamp,
+    pub changed_by: String,
+    pub hash: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TaskMeta {
+    pub format: u32,
+    pub files: BTreeMap<String, Entry>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct History {
+    pub format: u32,
+    pub versions: Vec<VersionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionRecord {
+    pub n: u32,
+    pub hash: String,
+    pub size: u64,
+    /// 这份内容是何时、由谁写下的。
+    pub written_at: Timestamp,
+    pub written_by: String,
+    pub replaced_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TrashRecord {
+    pub format: u32,
+    pub path: String,
+    pub entry: Entry,
+    pub deleted_at: Timestamp,
+    pub deleted_by: String,
+    /// 不是经 Satchel 删除，而是扫描时发现文件没了，用基线补存的。
+    pub external: bool,
+}
+
+pub(crate) struct TrashItem {
+    pub id: String,
+    pub record: TrashRecord,
+    pub path: StorePath,
+    pub content: PathBuf,
+    /// 删除或恢复做到一半被中断时，记录还在而内容不在这里。
+    pub present: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Marker {
+    format: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Layout {
+    pub root: PathBuf,
+}
+
+impl Layout {
+    pub fn open(configured: &Path) -> Result<Layout> {
+        let root = match configured.canonicalize() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::BadRoot(format!(
+                    "存放路径 {} 不存在。如果它在外接磁盘上，请先挂载；否则由用户新建：mkdir -p '{}'",
+                    configured.display(),
+                    configured.display()
+                )));
+            }
+            other => other.at("打开存放路径", configured)?,
+        };
+        if !root.is_dir() {
+            return Err(Error::BadRoot(format!("存放路径 {} 不是目录", root.display())));
+        }
+        if root.to_str().is_none() {
+            return Err(Error::BadRoot("存放路径不是 UTF-8，无法使用".into()));
+        }
+        if let Some(repo) = git::enclosing(&root) {
+            return Err(Error::BadRoot(format!(
+                "存放路径 {} 位于 git 仓库 {} 内。请用户在配置里换一个仓库之外的目录",
+                root.display(),
+                repo.display()
+            )));
+        }
+        let layout = Layout { root };
+        layout.init()?;
+        Ok(layout)
+    }
+
+    fn init(&self) -> Result<()> {
+        let marker = self.root.join(".satchel.json");
+        let known = fsx::read_json::<Marker>(&marker)?.is_some();
+        if !known {
+            // 误把主目录之类填成存放路径时，不能把里面的文件都当成资料收进来。
+            let entries = fs::read_dir(&self.root).at("读取目录", &self.root)?;
+            if entries.flatten().any(|e| !e.file_name().as_encoded_bytes().starts_with(b".")) {
+                return Err(Error::BadRoot(format!(
+                    "{} 里已有其他文件，又没有 .satchel.json，不像是 Satchel 的存放目录。\
+                     请用户换一个空目录；如果是从别处复制来的，请连同点开头的隐藏文件一起复制",
+                    self.root.display()
+                )));
+            }
+        }
+        for dir in [".tmp", ".trash", ".versions", ".versions/objects", ".versions/files"] {
+            self.ensure_dir(&self.root.join(dir))?;
+        }
+        if !known {
+            fsx::write_json(&self.tmp(), &marker, &Marker { format: FORMAT })?;
+        }
+        Ok(())
+    }
+
+    pub fn tmp(&self) -> PathBuf {
+        self.root.join(".tmp")
+    }
+
+    /// 独占整个存放路径。进程退出或被杀时由系统释放。
+    pub fn lock(&self) -> Result<File> {
+        let path = self.root.join(".lock");
+        let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path).at("打开锁文件", &path)?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::Error(e)) => return Err(e).at("锁定", &path),
+                Err(TryLockError::WouldBlock) if start.elapsed() > LOCK_TIMEOUT => {
+                    return Err(Error::Busy("另一个 Satchel 进程占用存放目录超过 30 秒，请稍后重试".into()));
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    // ---- 目录与路径 ----
+
+    fn ensure_dir(&self, dir: &Path) -> Result<()> {
+        match fs::create_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_real_dir(dir),
+            other => other.at("新建目录", dir),
+        }
+    }
+
+    /// 文件的绝对路径。逐级确认上级都是真实目录，不经符号链接跑到存放路径外面。
+    pub fn locate(&self, path: &StorePath, create: bool) -> Result<PathBuf> {
+        let rel = path.to_string();
+        let mut abs = self.root.clone();
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            abs.push(part);
+            if parts.peek().is_some() {
+                if create {
+                    self.ensure_dir(&abs)?;
+                } else {
+                    check_real_dir(&abs)?;
+                }
+            }
+        }
+        Ok(abs)
+    }
+
+    /// 项目目录，没有就新建。
+    pub fn project_dir(&self, project: &ProjectName) -> Result<PathBuf> {
+        let client = self.root.join(&project.client);
+        self.ensure_dir(&client)?;
+        let dir = client.join(&project.name);
+        self.ensure_dir(&dir)?;
+        Ok(dir)
+    }
+
+    pub fn meta_path(&self, task_key: &str) -> PathBuf {
+        self.root.join(task_key).join(".meta.json")
+    }
+
+    // ---- 基线与旧版本 ----
+
+    fn object_path(&self, hash: &str) -> PathBuf {
+        self.root.join(".versions/objects").join(&hash[..2]).join(hash)
+    }
+
+    pub fn has_object(&self, hash: &str, size: u64) -> bool {
+        fsx::valid_hash(hash)
+            && fs::symlink_metadata(self.object_path(hash)).is_ok_and(|m| m.is_file() && m.len() == size)
+    }
+
+    /// 留一份内容。必须是独立的副本：硬链接会随外部软件的原地改写一起变。
+    pub fn keep_object(&self, staged: &Staged) -> Result<()> {
+        if self.has_object(&staged.hash, staged.size) {
+            return Ok(());
+        }
+        let copy = self.tmp().join(fsx::new_id());
+        let result = (|| {
+            fs::copy(&staged.path, &copy).at("保存基线", &copy)?;
+            File::open(&copy).and_then(|f| f.sync_data()).at("保存基线", &copy)?;
+            fs::set_permissions(&copy, Permissions::from_mode(0o444)).at("保存基线", &copy)?;
+            let dest = self.object_path(&staged.hash);
+            self.ensure_dir(dest.parent().expect("对象路径总有上级"))?;
+            fs::rename(&copy, &dest).at("保存基线", &dest)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&copy);
+        }
+        result
+    }
+
+    /// 把一份保存过的内容取到暂存区，并核对哈希。
+    pub fn stage_object(&self, hash: &str) -> Result<Staged> {
+        if !fsx::valid_hash(hash) {
+            return Err(Error::Corrupt("版本记录里的哈希不正确".into()));
+        }
+        let path = self.object_path(hash);
+        let staged = fsx::stage(&self.tmp(), &mut fsx::open_plain(&path).at("读取旧版本", &path)?)?;
+        if staged.hash != hash {
+            return Err(Error::Corrupt(format!("旧版本 {} 已损坏，没有恢复", path.display())));
+        }
+        Ok(staged)
+    }
+
+    fn history_path(&self, id: &str) -> PathBuf {
+        self.root.join(".versions/files").join(format!("{id}.json"))
+    }
+
+    pub fn history(&self, id: &str) -> Result<Vec<VersionRecord>> {
+        Ok(fsx::read_json::<History>(&self.history_path(id))?.map(|h| h.versions).unwrap_or_default())
+    }
+
+    /// 把 `old` 描述的内容记为旧版本，返回版本号。没有留下内容的（日志、大文件）返回 `None`。
+    pub fn add_version(&self, name: &str, old: &Entry, replaced_at: Timestamp) -> Result<Option<u32>> {
+        if !keeps_versions(name, old.size) || !self.has_object(&old.hash, old.size) {
+            return Ok(None);
+        }
+        let path = self.history_path(&old.id);
+        let mut versions = match self.history(&old.id) {
+            Err(Error::Corrupt(_)) => {
+                fsx::set_aside(&path)?;
+                Vec::new()
+            }
+            other => other?,
+        };
+        // 上次写完记录、没来得及写 .meta.json 就中断时，会再来一次。
+        if let Some(last) = versions.last()
+            && last.hash == old.hash
+            && last.written_at == old.changed_at
+        {
+            return Ok(Some(last.n));
+        }
+        let n = versions.last().map_or(1, |v| v.n + 1);
+        versions.push(VersionRecord {
+            n,
+            hash: old.hash.clone(),
+            size: old.size,
+            written_at: old.changed_at,
+            written_by: old.changed_by.clone(),
+            replaced_at,
+        });
+        fsx::write_json(&self.tmp(), &path, &History { format: FORMAT, versions })?;
+        Ok(Some(n))
+    }
+
+    // ---- 回收站 ----
+
+    /// 返回全部条目，以及读不出来的条目路径。
+    pub fn trash(&self) -> Result<(Vec<TrashItem>, Vec<PathBuf>)> {
+        let dir = self.root.join(".trash");
+        let (mut items, mut broken) = (Vec::new(), Vec::new());
+        for found in fs::read_dir(&dir).at("读取回收站", &dir)? {
+            let entry_dir = found.at("读取回收站", &dir)?.path();
+            let Some(id) = entry_dir.file_name().and_then(|n| n.to_str()).filter(|n| fsx::valid_id(n)) else {
+                continue;
+            };
+            let record = match fsx::read_json::<TrashRecord>(&entry_dir.join("entry.json")) {
+                Ok(Some(record)) if fsx::valid_id(&record.entry.id) => record,
+                // 新建条目时中断，内容还没移进来。
+                Ok(None) if !entry_dir.join("file").exists() => continue,
+                _ => {
+                    broken.push(entry_dir);
+                    continue;
+                }
+            };
+            let Some(path) = StorePath::parse(&record.path) else {
+                broken.push(entry_dir);
+                continue;
+            };
+            let content = entry_dir.join("file").join(path.name());
+            let present = fs::symlink_metadata(&content).is_ok_and(|m| m.is_file());
+            items.push(TrashItem { id: id.to_owned(), record, path, content, present });
+        }
+        items.sort_by(|a, b| b.record.deleted_at.cmp(&a.record.deleted_at).then_with(|| a.id.cmp(&b.id)));
+        Ok((items, broken))
+    }
+
+    /// 先写记录再移入文件，中断在任何一步都能看出文件在哪。
+    pub fn trash_file(&self, file: &Path, record: &TrashRecord, name: &str) -> Result<String> {
+        let (id, content) = self.new_trash_dir(name)?;
+        let dir = self.root.join(".trash").join(&id);
+        let moved = fsx::write_json(&self.tmp(), &dir.join("entry.json"), record)
+            .and_then(|()| fs::rename(file, &content).at("移入回收站", file));
+        if let Err(e) = moved {
+            self.remove_trash_dir(&id);
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    /// 文件已经被外部删除，用基线补一份。
+    pub fn trash_object(&self, record: &TrashRecord, name: &str) -> Result<()> {
+        let staged = self.stage_object(&record.entry.hash)?;
+        let (id, content) = self.new_trash_dir(name)?;
+        fs::rename(&staged.path, &content).at("移入回收站", &content)?;
+        staged.placed();
+        fsx::write_json(&self.tmp(), &self.root.join(".trash").join(&id).join("entry.json"), record)
+    }
+
+    fn new_trash_dir(&self, name: &str) -> Result<(String, PathBuf)> {
+        let id = fsx::new_id();
+        let files = self.root.join(".trash").join(&id).join("file");
+        fs::create_dir_all(&files).at("新建目录", &files)?;
+        Ok((id, files.join(name)))
+    }
+
+    /// 只在内容已移走，或内容另有保存时调用。
+    pub fn remove_trash_dir(&self, id: &str) {
+        let _ = fs::remove_dir_all(self.root.join(".trash").join(id));
+    }
+}
+
+fn check_real_dir(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir).at("读取目录", dir)?;
+    if meta.is_symlink() {
+        return Err(Error::Invalid(format!("{} 是符号链接，可能指向存放路径之外，已拒绝", dir.display())));
+    }
+    if !meta.is_dir() {
+        return Err(Error::Exists(format!("{} 已存在且不是目录", dir.display())));
+    }
+    Ok(())
+}

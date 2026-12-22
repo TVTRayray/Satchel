@@ -1,0 +1,1024 @@
+//! 对外的统一入口。每个操作先检查权限，再加锁、扫描、执行。
+
+use crate::{
+    config::{self, Config, Permissions},
+    error::{Error, IoContext, Result},
+    fsx::{self, FORMAT, Staged, Stat},
+    git,
+    index::Index,
+    layout::{Entry, Layout, TrashItem, TrashRecord, VersionRecord, keeps_versions},
+    names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, StorePath, Usage, check_name},
+    project::{Project, Registry, RepoRef},
+    scan::{self, Node, Snapshot, Warning},
+    text::{self, Text},
+};
+use jiff::Timestamp;
+use serde::Serialize;
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+/// 谁在操作。`label` 记为文件的来源。
+#[derive(Debug, Clone)]
+pub struct Caller {
+    agent: bool,
+    label: String,
+}
+
+impl Caller {
+    /// 界面：不受开关限制。
+    pub fn human() -> Caller {
+        Caller { agent: false, label: "我".into() }
+    }
+
+    /// 命令行：受五个开关限制。
+    pub fn agent(label: &str) -> Result<Caller> {
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control) {
+            return Err(Error::Invalid("来源名称要在 1 到 64 个字之间，不能有控制字符".into()));
+        }
+        Ok(Caller { agent: true, label: label.into() })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Add,
+    View,
+    Edit,
+    Delete,
+}
+
+/// 指明一个已有的文件。
+#[derive(Debug, Clone, Default)]
+pub struct Target {
+    /// 文件名、`用途/文件名`、`任务/用途/文件名`、存放路径下的绝对路径，或文件编号。
+    pub file: String,
+    /// 不填就是当前项目。
+    pub project: Option<ProjectName>,
+    /// 读到的是哪个版本（[`FileInfo::revision`]）。内容已变时返回 [`Error::Conflict`]。
+    pub expected: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum Scope {
+    #[default]
+    Current,
+    Project(ProjectName),
+    All,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub scope: Scope,
+    pub client: Option<String>,
+    pub task: Option<String>,
+    pub usage: Option<Usage>,
+    /// 要同时带有这些标签。
+    pub tags: Vec<String>,
+    /// 文件名包含这段文字，不分大小写。
+    pub name: Option<String>,
+    /// 按修改时间，含起点，不含终点。
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
+}
+
+pub enum Input<'a> {
+    Path(&'a Path),
+    Reader(&'a mut dyn Read),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewFile {
+    pub project: Option<ProjectName>,
+    pub task: Option<String>,
+    pub usage: Option<Usage>,
+    /// 从文件读取时默认用原文件名。
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    /// 存好后删除原文件。原文件在 git 仓库里时拒绝。
+    pub remove_source: bool,
+}
+
+/// 改名或移动的去向，不填的保持不变。
+#[derive(Debug, Clone, Default)]
+pub struct Destination {
+    pub project: Option<ProjectName>,
+    pub task: Option<String>,
+    pub usage: Option<Usage>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Registration {
+    /// 默认“个人”。
+    pub client: Option<String>,
+    /// 默认取第一个代码目录的名称。
+    pub name: Option<String>,
+    pub repos: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileInfo {
+    pub id: String,
+    pub client: String,
+    pub project: String,
+    pub task: String,
+    /// 文件不在四个用途目录里时为空。
+    pub usage: Option<Usage>,
+    pub name: String,
+    /// 绝对路径。
+    pub path: PathBuf,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub added_at: Timestamp,
+    pub changed_at: Timestamp,
+    pub changed_by: String,
+    pub size: u64,
+    /// 内容的 BLAKE3 哈希，修改时用来确认没有被别人改过。
+    pub revision: String,
+    pub keeps_versions: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Added {
+    #[serde(flatten)]
+    pub file: FileInfo,
+    /// 要求移动，但原文件没能删掉。
+    pub source_kept: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Changed {
+    #[serde(flatten)]
+    pub file: FileInfo,
+    pub changed: bool,
+    /// 改动前的内容记成了第几版。
+    pub saved_version: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Hit {
+    #[serde(flatten)]
+    pub file: FileInfo,
+    /// 含有搜索词的前几行：行号和内容。只有文件名或标签匹配时为空。
+    pub lines: Vec<(usize, String)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchResult {
+    pub total: usize,
+    pub hits: Vec<Hit>,
+    /// 搜索范围内只索引了开头的大文件，它们后面的内容搜不到。
+    pub partially_indexed: Vec<PathBuf>,
+}
+
+pub struct Opened {
+    pub file: FileInfo,
+    pub handle: File,
+    /// 实际打开的这份内容的大小；看旧版本时与 `file.size` 不同。
+    pub size: u64,
+}
+
+impl Opened {
+    /// 读出全部字节，以及与这些字节严格对应的版本标识。
+    pub fn bytes(&mut self) -> Result<(Vec<u8>, String)> {
+        let mut bytes = Vec::new();
+        self.handle.read_to_end(&mut bytes).at("读取", &self.file.path)?;
+        let revision = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, revision))
+    }
+
+    /// 按自动识别或指定的编码解码；不是文本时返回 `None`。
+    pub fn text(&mut self, encoding: Option<&str>) -> Result<Option<(Text, String)>> {
+        let (bytes, revision) = self.bytes()?;
+        let text = match encoding {
+            None => text::decode(&bytes, false),
+            Some(label) => {
+                Some(text::decode_as(&bytes, label).ok_or_else(|| Error::Invalid(format!("不认识编码 {label:?}")))?)
+            }
+        };
+        Ok(text.map(|t| (t, revision)))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Versions {
+    #[serde(flatten)]
+    pub file: FileInfo,
+    pub versions: Vec<VersionRecord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrashEntry {
+    /// 恢复时用的回收站编号。
+    pub trash_id: String,
+    pub client: String,
+    pub project: String,
+    /// `任务/用途/文件名`
+    pub original: String,
+    pub name: String,
+    pub size: u64,
+    pub tags: Vec<String>,
+    pub deleted_at: Timestamp,
+    pub deleted_by: String,
+}
+
+#[derive(Debug)]
+pub struct Status {
+    pub root: PathBuf,
+    pub config: PathBuf,
+    pub permissions: Permissions,
+    pub current: Option<Project>,
+    /// 当前项目的任务；没有查看权限时为空。
+    pub tasks: Vec<String>,
+    pub warnings: Vec<Warning>,
+}
+
+#[derive(Debug)]
+pub struct Reindexed {
+    pub files: usize,
+    pub warnings: Vec<Warning>,
+    /// 因为没有查看权限而没有列出的提示数。
+    pub hidden_warnings: usize,
+}
+
+pub struct Satchel {
+    caller: Caller,
+    config: Config,
+    layout: Layout,
+    index_file: PathBuf,
+    current: Option<Project>,
+    broken_projects: Vec<String>,
+}
+
+/// 持锁期间的一次操作。字段顺序即释放顺序：先关索引，最后放锁。
+struct Session {
+    index: Index,
+    snap: Snapshot,
+    _lock: File,
+}
+
+impl Satchel {
+    /// 读配置并打开存放路径。`cwd` 用来判断当前项目，界面可以不给。
+    pub fn open(caller: Caller, cwd: Option<&Path>) -> Result<Satchel> {
+        Satchel::with_config(caller, Config::load()?, &config::index_dir()?, cwd)
+    }
+
+    pub(crate) fn with_config(caller: Caller, config: Config, index_dir: &Path, cwd: Option<&Path>) -> Result<Satchel> {
+        let index_dir = config::resolve(index_dir);
+        if config.root.canonicalize().is_ok_and(|root| index_dir.starts_with(root)) {
+            return Err(Error::BadRoot(format!(
+                "存放路径 {} 包含了索引目录 {}。请用户在配置里换一个目录",
+                config.root.display(),
+                index_dir.display()
+            )));
+        }
+        let layout = Layout::open(&config.root)?;
+        let index_file = Index::file(&index_dir, &layout.root);
+        let registry = Registry::load(&layout)?;
+        let current = match cwd {
+            Some(dir) => registry.find(&dir.canonicalize().at("打开当前目录", dir)?)?.cloned(),
+            None => None,
+        };
+        Ok(Satchel { caller, config, layout, index_file, current, broken_projects: registry.broken })
+    }
+
+    // ---- 权限 ----
+
+    /// 只看开关，不看是哪个项目。在读写任何东西之前调用。
+    fn check_switch(&self, action: Action) -> Result<()> {
+        if !self.caller.agent {
+            return Ok(());
+        }
+        let p = self.config.permissions;
+        let (on, name, key) = match action {
+            Action::Add => (p.add, "新增", "add"),
+            Action::View => (p.view, "查看", "view"),
+            Action::Edit => (p.edit, "修改", "edit"),
+            Action::Delete => (p.delete, "删除", "delete"),
+        };
+        if on { Ok(()) } else { Err(self.switched_off(name, key)) }
+    }
+
+    fn check_cross(&self) -> Result<()> {
+        if !self.caller.agent || self.config.permissions.cross_project {
+            return Ok(());
+        }
+        Err(self.switched_off("跨项目访问", "cross_project"))
+    }
+
+    fn switched_off(&self, name: &str, key: &str) -> Error {
+        Error::Denied(format!(
+            "“{name}”权限已关闭，命令没有执行。只有用户本人能打开它：{} 里 [permissions] 的 {key}",
+            self.config.path.display()
+        ))
+    }
+
+    /// 关掉“查看”就是什么都不能看，所以看其他项目要同时打开“查看”和“跨项目访问”。
+    fn authorize(&self, action: Action, project: &ProjectName) -> Result<()> {
+        self.check_switch(action)?;
+        if !self.caller.agent || self.current.as_ref().is_some_and(|c| &c.name == project) {
+            return Ok(());
+        }
+        if action == Action::View {
+            return self.check_cross();
+        }
+        Err(Error::Denied(format!(
+            "不能写入其他项目：{project} 不是当前目录所属的项目{}。命令没有执行",
+            self.current.as_ref().map(|c| format!("（当前是 {}）", c.name)).unwrap_or_default()
+        )))
+    }
+
+    fn can_view(&self, project: &ProjectName) -> bool {
+        self.authorize(Action::View, project).is_ok()
+    }
+
+    /// 提示信息里带有文件名，同样要按查看权限过滤。
+    fn can_view_warning(&self, warning: &Warning) -> bool {
+        let mut parts = warning.path.split('/');
+        match (parts.next(), parts.next()) {
+            (Some(client), Some(name)) => self.can_view(&ProjectName { client: client.into(), name: name.into() }),
+            _ => self.check_switch(Action::View).and_then(|()| self.check_cross()).is_ok(),
+        }
+    }
+
+    fn current_project(&self) -> Result<&ProjectName> {
+        self.current.as_ref().map(|c| &c.name).ok_or_else(|| {
+            let mut message = "当前目录不属于任何已登记的项目。先在代码目录里登记：\
+                               satchel project register --client <客户> --name <项目>"
+                .to_owned();
+            for broken in &self.broken_projects {
+                message.push_str(&format!("\n注意有登记文件读不出来：{broken}"));
+            }
+            Error::NotRegistered(message)
+        })
+    }
+
+    // ---- 会话 ----
+
+    fn begin(&self) -> Result<Session> {
+        let lock = self.layout.lock()?;
+        self.begin_locked(lock)
+    }
+
+    fn begin_locked(&self, lock: File) -> Result<Session> {
+        fsx::clean_tmp(&self.layout.tmp());
+        let attempt = || {
+            let index = Index::open(&self.index_file)?;
+            let snap = scan::reconcile(&self.layout, &index)?;
+            Ok::<_, Error>((index, snap))
+        };
+        let (index, snap) = match attempt() {
+            Err(e) if e.is_broken_index() => {
+                Index::delete(&self.index_file)?;
+                attempt()?
+            }
+            other => other?,
+        };
+        Ok(Session { index, snap, _lock: lock })
+    }
+
+    /// 找到文件并检查对它所在项目的权限。
+    fn resolve(&self, session: &Session, action: Action, target: &Target) -> Result<Node> {
+        let scope = target.project.as_ref().or(self.current.as_ref().map(|c| &c.name));
+        let nodes = &session.snap.nodes;
+        let mut found: Vec<&Node> = Vec::new();
+        let file = target.file.as_str();
+        if Path::new(file).is_absolute() {
+            let real = config::resolve(Path::new(file));
+            let key = real.strip_prefix(&self.layout.root).ok().and_then(Path::to_str);
+            found.extend(key.and_then(|k| nodes.get(k)));
+        } else {
+            let in_scope = || nodes.values().filter(|n| scope.is_none_or(|s| &n.path.project == s));
+            found.extend(in_scope().filter(|n| n.path.in_project() == file));
+            if found.is_empty() {
+                let tail = format!("/{file}");
+                found.extend(in_scope().filter(|n| n.path.in_project().ends_with(&tail)));
+            }
+            if found.is_empty() {
+                found.extend(nodes.get(file));
+            }
+            if found.is_empty() {
+                found.extend(nodes.values().find(|n| n.entry.id == file));
+            }
+        }
+        let node = match found.as_slice() {
+            [node] => *node,
+            [] => {
+                // 没有当前项目时，先说清楚是没登记。
+                if scope.is_none() && self.caller.agent {
+                    self.current_project()?;
+                }
+                return Err(Error::NotFound(format!("没有找到文件“{file}”。可用 satchel list 查看")));
+            }
+            many => {
+                let mut message = format!("“{file}”对应 {} 个文件，请写成“任务/用途/文件名”或用编号", many.len());
+                for node in many.iter().filter(|n| self.can_view(&n.path.project)) {
+                    message.push_str(&format!("\n  {}  {}", node.entry.id, node.path.in_project()));
+                }
+                return Err(Error::Ambiguous(message));
+            }
+        };
+        self.authorize(action, &node.path.project)?;
+        if let Some(expected) = &target.expected
+            && *expected != node.entry.hash
+        {
+            return Err(Error::Conflict { expected: expected.clone(), actual: node.entry.hash.clone() });
+        }
+        Ok(node.clone())
+    }
+
+    /// 尽早拒绝：明确指定了项目或只能是当前项目时，不必先扫描。
+    fn check_target(&self, action: Action, target: &Target) -> Result<()> {
+        self.check_switch(action)?;
+        match &target.project {
+            Some(project) => self.authorize(action, project),
+            None => Ok(()),
+        }
+    }
+
+    fn info(&self, node: &Node) -> FileInfo {
+        let Node { path, entry, .. } = node;
+        FileInfo {
+            id: entry.id.clone(),
+            client: path.project.client.clone(),
+            project: path.project.name.clone(),
+            task: path.task.clone(),
+            usage: path.usage(),
+            name: path.name().to_owned(),
+            path: self.layout.root.join(path.to_string()),
+            tags: entry.tags.clone(),
+            source: entry.source.clone(),
+            added_at: entry.added_at,
+            changed_at: entry.changed_at,
+            changed_by: entry.changed_by.clone(),
+            size: entry.size,
+            revision: entry.hash.clone(),
+            keeps_versions: keeps_versions(path.name(), entry.size),
+        }
+    }
+
+    // ---- 项目登记（不受开关控制）----
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        Ok(Registry::load(&self.layout)?.projects)
+    }
+
+    pub fn register(&self, registration: &Registration) -> Result<Project> {
+        let repos: Vec<RepoRef> =
+            registration.repos.iter().map(|dir| RepoRef::from_dir(dir, &self.layout)).collect::<Result<_>>()?;
+        let name = match (&registration.name, repos.first()) {
+            (Some(name), _) => name.clone(),
+            (None, Some(repo)) => repo.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            (None, None) => return Err(Error::Invalid("没有代码目录的项目必须写明项目名".into())),
+        };
+        let name = ProjectName::new(registration.client.as_deref().unwrap_or(DEFAULT_CLIENT), &name)?;
+        let _lock = self.layout.lock()?;
+        Registry::load(&self.layout)?.register(&self.layout, &name, repos)
+    }
+
+    pub fn status(&self) -> Result<Status> {
+        let mut status = Status {
+            root: self.layout.root.clone(),
+            config: self.config.path.clone(),
+            permissions: self.config.permissions,
+            current: self.current.clone(),
+            tasks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        if self.check_switch(Action::View).is_err() {
+            return Ok(status);
+        }
+        let session = self.begin()?;
+        if let Some(current) = &self.current {
+            let prefix = format!("{}/", current.name);
+            status.tasks =
+                session.snap.tasks.iter().filter_map(|t| t.strip_prefix(&prefix)).map(str::to_owned).collect();
+        }
+        status.warnings = session.snap.warnings.into_iter().filter(|w| self.can_view_warning(w)).collect();
+        Ok(status)
+    }
+
+    // ---- 查看 ----
+
+    fn check_scope(&self, scope: &Scope) -> Result<Option<ProjectName>> {
+        self.check_switch(Action::View)?;
+        match scope {
+            Scope::Current => Ok(Some(self.current_project()?.clone())),
+            Scope::Project(name) => {
+                self.authorize(Action::View, name)?;
+                Ok(Some(name.clone()))
+            }
+            Scope::All => self.check_cross().map(|()| None),
+        }
+    }
+
+    fn select<'a>(&self, session: &'a Session, only: Option<&ProjectName>, filter: &Filter) -> Vec<&'a Node> {
+        let name = filter.name.as_ref().map(|n| n.to_lowercase());
+        let mut nodes: Vec<&Node> = session
+            .snap
+            .nodes
+            .values()
+            .filter(|n| {
+                only.is_none_or(|p| &n.path.project == p)
+                    && filter.client.as_ref().is_none_or(|c| &n.path.project.client == c)
+                    && filter.task.as_ref().is_none_or(|t| &n.path.task == t)
+                    && filter.usage.is_none_or(|u| n.path.usage() == Some(u))
+                    && filter.tags.iter().all(|t| n.entry.tags.contains(t))
+                    && name.as_ref().is_none_or(|q| n.path.name().to_lowercase().contains(q))
+                    && filter.since.is_none_or(|t| n.entry.changed_at >= t)
+                    && filter.until.is_none_or(|t| n.entry.changed_at < t)
+            })
+            .collect();
+        nodes.sort_by_key(|n| std::cmp::Reverse(n.entry.changed_at));
+        nodes
+    }
+
+    /// 最近修改的在前。
+    pub fn list(&self, filter: &Filter) -> Result<Vec<FileInfo>> {
+        let only = self.check_scope(&filter.scope)?;
+        let session = self.begin()?;
+        Ok(self.select(&session, only.as_ref(), filter).into_iter().map(|n| self.info(n)).collect())
+    }
+
+    /// 每个词都要出现在文件名、标签或内容里（不必在同一处）。词内的空格按原样匹配。
+    pub fn search(&self, terms: &[String], filter: &Filter, limit: usize) -> Result<SearchResult> {
+        let only = self.check_scope(&filter.scope)?;
+        let terms: Vec<&str> = terms.iter().map(|t| t.trim()).collect();
+        if terms.is_empty() || terms.iter().any(|t| t.is_empty()) {
+            return Err(Error::Invalid("搜索词不能为空".into()));
+        }
+        let session = self.begin()?;
+        let rows = session.index.rows()?;
+        let row_of = |n: &Node| rows.get(&n.path.to_string());
+        let mut nodes = self.select(&session, only.as_ref(), filter);
+        let partially_indexed = nodes
+            .iter()
+            .filter(|n| row_of(n).is_some_and(|r| r.partial))
+            .map(|n| self.layout.root.join(n.path.to_string()))
+            .collect();
+        for term in &terms {
+            let lower = term.to_lowercase();
+            let in_text: HashSet<i64> = session.index.matching(term)?.into_iter().collect();
+            nodes.retain(|n| {
+                n.path.name().to_lowercase().contains(&lower)
+                    || n.entry.tags.iter().any(|t| t.to_lowercase().contains(&lower))
+                    || row_of(n).is_some_and(|r| in_text.contains(&r.rowid))
+            });
+        }
+        let total = nodes.len();
+        let mut hits = Vec::new();
+        for node in nodes.into_iter().take(limit) {
+            let body = row_of(node).map(|r| session.index.text(r.rowid)).transpose()?.flatten();
+            let lines = body.map(|b| matching_lines(&b, &terms)).unwrap_or_default();
+            hits.push(Hit { file: self.info(node), lines });
+        }
+        Ok(SearchResult { total, hits, partially_indexed })
+    }
+
+    /// 文件信息，含绝对路径。
+    pub fn locate(&self, target: &Target) -> Result<FileInfo> {
+        self.check_target(Action::View, target)?;
+        let session = self.begin()?;
+        Ok(self.info(&self.resolve(&session, Action::View, target)?))
+    }
+
+    /// 打开当前内容或某个旧版本。返回后已不占锁，慢慢读也不会挡住别人。
+    pub fn read(&self, target: &Target, version: Option<u32>) -> Result<Opened> {
+        self.check_target(Action::View, target)?;
+        let session = self.begin()?;
+        let node = self.resolve(&session, Action::View, target)?;
+        let file = self.info(&node);
+        let handle = match version {
+            None => {
+                let abs = self.layout.locate(&node.path, false)?;
+                fsx::open_plain(&abs).at("读取", &abs)?
+            }
+            Some(n) => {
+                // 打开后暂存文件即被删除，句柄仍可读。
+                let staged = self.layout.stage_object(&self.version(&node, n)?.hash)?;
+                File::open(&staged.path).at("读取旧版本", &staged.path)?
+            }
+        };
+        let size = handle.metadata().at("读取", &file.path)?.len();
+        Ok(Opened { file, handle, size })
+    }
+
+    pub fn versions(&self, target: &Target) -> Result<Versions> {
+        self.check_target(Action::View, target)?;
+        let session = self.begin()?;
+        let node = self.resolve(&session, Action::View, target)?;
+        Ok(Versions { file: self.info(&node), versions: self.layout.history(&node.entry.id)? })
+    }
+
+    fn version(&self, node: &Node, n: u32) -> Result<VersionRecord> {
+        self.layout
+            .history(&node.entry.id)?
+            .into_iter()
+            .find(|v| v.n == n)
+            .ok_or_else(|| Error::NotFound(format!("“{}”没有第 {n} 版。可用 satchel versions 查看", node.path.name())))
+    }
+
+    // ---- 新增 ----
+
+    /// 存入一个文件。同名文件已存在时拒绝，绝不覆盖。
+    pub fn add(&self, input: Input<'_>, new: &NewFile) -> Result<Added> {
+        self.check_switch(Action::Add)?;
+        let project = match &new.project {
+            Some(p) => p.clone(),
+            None => self.current_project()?.clone(),
+        };
+        self.authorize(Action::Add, &project)?;
+        let name = match (&new.name, &input) {
+            (Some(name), _) => name.clone(),
+            (None, Input::Path(path)) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::Invalid(format!("{} 没有可用的文件名，请另外指定名称", path.display())))?
+                .to_owned(),
+            (None, Input::Reader(_)) => return Err(Error::Invalid("从标准输入存入时必须指定文件名".into())),
+        };
+        let usage = new.usage.unwrap_or_else(|| Usage::guess(&name));
+        let path = StorePath::new(&project, new.task.as_deref().unwrap_or(DEFAULT_TASK), usage, &name)?;
+        let tags = clean_tags(&new.tags)?;
+        let (staged, source) = self.stage_input(input, new.remove_source)?;
+
+        let mut session = self.begin()?;
+        if Registry::load(&self.layout)?.get(&project).is_none() {
+            return Err(Error::NotFound(format!("没有登记项目 {project}")));
+        }
+        let now = Timestamp::now();
+        let entry = Entry {
+            id: fsx::new_id(),
+            tags,
+            source: self.caller.label.clone(),
+            added_at: now,
+            changed_at: now,
+            changed_by: self.caller.label.clone(),
+            hash: staged.hash.clone(),
+            size: staged.size,
+        };
+        if keeps_versions(&name, staged.size) {
+            self.layout.keep_object(&staged)?;
+        }
+        let abs = self.layout.locate(&path, true)?;
+        self.place_new(&staged.path, &abs, &path)?;
+        staged.placed();
+        let node = self.commit(&mut session, None, path, entry)?;
+        let source_kept = source.and_then(|(path, stat)| remove_source(&path, stat).err());
+        Ok(Added { file: self.info(&node), source_kept })
+    }
+
+    /// 在加锁之前读入内容，等待标准输入或复制大文件时不会挡住别人。
+    fn stage_input(&self, input: Input<'_>, remove: bool) -> Result<(Staged, Option<(PathBuf, Stat)>)> {
+        let path = match input {
+            Input::Reader(reader) => return Ok((fsx::stage(&self.layout.tmp(), reader)?, None)),
+            Input::Path(path) => path,
+        };
+        let real = path.canonicalize().at("打开", path)?;
+        if real.starts_with(&self.layout.root) {
+            return Err(Error::Invalid(format!(
+                "{} 已经在存放路径里，不能再存一次；改位置请用 satchel mv",
+                path.display()
+            )));
+        }
+        if remove {
+            // 删掉仓库里的文件会改变项目的 git 状态。
+            if let Some(repo) = git::enclosing(&real) {
+                return Err(Error::Invalid(format!(
+                    "{} 在 git 仓库 {} 里，不能移动，以免改动项目。去掉移动选项即可复制存入",
+                    path.display(),
+                    repo.display()
+                )));
+            }
+            if path.is_symlink() {
+                return Err(Error::Invalid(format!("{} 是符号链接，只能复制存入", path.display())));
+            }
+        }
+        let mut file = fsx::open_plain(&real).at("读取", path)?;
+        let stat = Stat::from(&file.metadata().at("读取", path)?);
+        let staged = fsx::stage(&self.layout.tmp(), &mut file)?;
+        Ok((staged, remove.then_some((real, stat))))
+    }
+
+    fn place_new(&self, from: &Path, to: &Path, path: &StorePath) -> Result<()> {
+        fsx::rename_noreplace(from, to).map_err(|source| match source.kind() {
+            io::ErrorKind::AlreadyExists => Error::Exists(format!(
+                "{} 已存在，没有覆盖。请换个文件名，或用 satchel write 修改它",
+                path.in_project()
+            )),
+            _ => Error::Io { context: format!("写入 {} 失败", to.display()), source },
+        })
+    }
+
+    /// 文件已经就位后更新记录：先 `.meta.json`，再索引。跨任务移动时先写新位置再写旧位置。
+    fn commit(&self, session: &mut Session, from: Option<&StorePath>, path: StorePath, entry: Entry) -> Result<Node> {
+        let abs = self.layout.root.join(path.to_string());
+        let stat = Stat::from(&fs::symlink_metadata(&abs).at("读取", &abs)?);
+        // 不标 settled：就位之后外部软件可能已经又改过，下次扫描会核对哈希。
+        let node = Node { path, entry, stat, settled: false };
+        let (key, task) = (node.path.to_string(), node.path.task_key());
+        let snap = &mut session.snap;
+        let old = from.map(|p| (p.to_string(), p.task_key())).filter(|(k, _)| *k != key);
+        if let Some((old_key, _)) = &old {
+            snap.nodes.remove(old_key);
+        }
+        snap.nodes.insert(key.clone(), node.clone());
+        snap.write_meta(&self.layout, &task)?;
+        session.index.begin()?;
+        if let Some((old_key, old_task)) = &old {
+            if *old_task != task {
+                snap.write_meta(&self.layout, old_task)?;
+            }
+            session.index.remove(old_key)?;
+        }
+        session.index.put(&node, &abs)?;
+        session.index.commit()?;
+        Ok(node)
+    }
+
+    // ---- 修改 ----
+
+    /// 替换内容，原内容留作旧版本。内容相同时什么也不做。
+    pub fn write(&self, target: &Target, input: Input<'_>) -> Result<Changed> {
+        self.check_target(Action::Edit, target)?;
+        let (staged, _) = self.stage_input(input, false)?;
+        let mut session = self.begin()?;
+        let node = self.resolve(&session, Action::Edit, target)?;
+        self.replace(&mut session, node, staged)
+    }
+
+    /// 恢复旧版本；当前内容也会先留作旧版本。
+    pub fn revert(&self, target: &Target, version: u32) -> Result<Changed> {
+        self.check_target(Action::Edit, target)?;
+        let mut session = self.begin()?;
+        let node = self.resolve(&session, Action::Edit, target)?;
+        let staged = self.layout.stage_object(&self.version(&node, version)?.hash)?;
+        self.replace(&mut session, node, staged)
+    }
+
+    fn replace(&self, session: &mut Session, node: Node, staged: Staged) -> Result<Changed> {
+        if staged.hash == node.entry.hash {
+            return Ok(Changed { file: self.info(&node), changed: false, saved_version: None });
+        }
+        if keeps_versions(node.path.name(), staged.size) {
+            self.layout.keep_object(&staged)?;
+        }
+        let abs = self.layout.locate(&node.path, false)?;
+        let meta = fs::symlink_metadata(&abs).at("读取", &abs)?;
+        // 扫描之后外部软件又保存过，这份内容还没有留底，不能盖掉。
+        if Stat::from(&meta) != node.stat {
+            return Err(Error::Busy(format!("{} 刚被其他软件修改，没有写入，请重试", node.path.in_project())));
+        }
+        self.ensure_baseline(&node, node.path.name(), &abs)?;
+        fs::set_permissions(&staged.path, meta.permissions()).at("设置权限", &staged.path)?;
+        fs::rename(&staged.path, &abs).at("写入", &abs)?;
+        let now = Timestamp::now();
+        let saved_version = self.layout.add_version(node.path.name(), &node.entry, now)?;
+        let entry = Entry {
+            hash: staged.hash.clone(),
+            size: staged.size,
+            changed_at: now,
+            changed_by: self.caller.label.clone(),
+            ..node.entry
+        };
+        staged.placed();
+        let node = self.commit(session, None, node.path, entry)?;
+        Ok(Changed { file: self.info(&node), changed: true, saved_version })
+    }
+
+    /// 扫描时已留过基线；这里防的是 `.versions` 被人删过，以及文件刚变成要留版本的类型。
+    fn ensure_baseline(&self, node: &Node, name: &str, file: &Path) -> Result<()> {
+        if keeps_versions(name, node.entry.size) && !self.layout.has_object(&node.entry.hash, node.entry.size) {
+            let staged = fsx::stage(&self.layout.tmp(), &mut fsx::open_plain(file).at("读取", file)?)?;
+            self.layout.keep_object(&staged)?;
+        }
+        Ok(())
+    }
+
+    /// 改名或移动。目标位置已有文件时拒绝。
+    pub fn relocate(&self, target: &Target, to: &Destination) -> Result<Changed> {
+        self.check_target(Action::Edit, target)?;
+        if let Some(project) = &to.project {
+            self.authorize(Action::Edit, project)?;
+        }
+        if let Some(name) = &to.name {
+            check_name("文件", name)?;
+        }
+        if let Some(task) = &to.task {
+            check_name("任务", task)?;
+        }
+        let mut session = self.begin()?;
+        let node = self.resolve(&session, Action::Edit, target)?;
+        let project = to.project.clone().unwrap_or_else(|| node.path.project.clone());
+        if Registry::load(&self.layout)?.get(&project).is_none() && project != node.path.project {
+            return Err(Error::NotFound(format!("没有登记项目 {project}")));
+        }
+        // 用途目录以下可能还有用户自己建的子目录，移动时保留。
+        let mut parts: Vec<&str> = node.path.rest.split('/').collect();
+        if let Some(name) = &to.name {
+            *parts.last_mut().expect("至少有文件名") = name;
+        }
+        if let Some(usage) = to.usage {
+            if node.path.usage().is_some() {
+                parts.remove(0);
+            }
+            parts.insert(0, usage.as_str());
+        }
+        let path = StorePath {
+            project,
+            task: to.task.clone().unwrap_or_else(|| node.path.task.clone()),
+            rest: parts.join("/"),
+        };
+        if path == node.path {
+            return Ok(Changed { file: self.info(&node), changed: false, saved_version: None });
+        }
+        let from = self.layout.locate(&node.path, false)?;
+        // 从日志改成普通文件后开始留版本，要先补一份基线。
+        self.ensure_baseline(&node, path.name(), &from)?;
+        let abs = self.layout.locate(&path, true)?;
+        self.place_new(&from, &abs, &path)?;
+        let node = self.commit(&mut session, Some(&node.path), path, node.entry)?;
+        Ok(Changed { file: self.info(&node), changed: true, saved_version: None })
+    }
+
+    pub fn tag(&self, target: &Target, add: &[String], remove: &[String]) -> Result<Changed> {
+        self.check_target(Action::Edit, target)?;
+        let add = clean_tags(add)?;
+        let mut session = self.begin()?;
+        let node = self.resolve(&session, Action::Edit, target)?;
+        let mut tags = node.entry.tags.clone();
+        tags.retain(|t| !remove.iter().any(|r| r.trim() == t));
+        for tag in add {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        if tags == node.entry.tags {
+            return Ok(Changed { file: self.info(&node), changed: false, saved_version: None });
+        }
+        let node = self.commit(&mut session, None, node.path, Entry { tags, ..node.entry })?;
+        Ok(Changed { file: self.info(&node), changed: true, saved_version: None })
+    }
+
+    // ---- 删除与回收站 ----
+
+    /// 移入回收站，返回回收站条目。
+    pub fn delete(&self, target: &Target) -> Result<TrashEntry> {
+        self.check_target(Action::Delete, target)?;
+        let mut session = self.begin()?;
+        let node = self.resolve(&session, Action::Delete, target)?;
+        let abs = self.layout.locate(&node.path, false)?;
+        let record = TrashRecord {
+            format: FORMAT,
+            path: node.path.to_string(),
+            entry: node.entry,
+            deleted_at: Timestamp::now(),
+            deleted_by: self.caller.label.clone(),
+            external: false,
+        };
+        let id = self.layout.trash_file(&abs, &record, node.path.name())?;
+        session.snap.nodes.remove(&record.path);
+        session.snap.write_meta(&self.layout, &node.path.task_key())?;
+        session.index.begin()?;
+        session.index.remove(&record.path)?;
+        session.index.commit()?;
+        Ok(trash_entry(&id, &record, &node.path))
+    }
+
+    /// 最近删除的在前。
+    pub fn trash(&self, scope: &Scope) -> Result<Vec<TrashEntry>> {
+        let only = self.check_scope(scope)?;
+        let _session = self.begin()?;
+        Ok(self
+            .layout
+            .trash()?
+            .0
+            .iter()
+            .filter(|t| t.present && only.as_ref().is_none_or(|p| &t.path.project == p))
+            .map(|t| trash_entry(&t.id, &t.record, &t.path))
+            .collect())
+    }
+
+    /// 恢复到原位置；`name` 可改用另一个文件名。位置已被占用时拒绝，回收站里的内容不动。
+    pub fn restore(&self, trash_id: &str, name: Option<&str>) -> Result<FileInfo> {
+        self.check_switch(Action::Delete)?;
+        if self.caller.agent {
+            self.current_project()?;
+        }
+        if let Some(name) = name {
+            check_name("文件", name)?;
+        }
+        let mut session = self.begin()?;
+        let items = self.layout.trash()?.0;
+        let item: &TrashItem = items
+            .iter()
+            .find(|t| t.id == trash_id && t.present)
+            .ok_or_else(|| Error::NotFound(format!("回收站里没有编号 {trash_id:?}。可用 satchel trash 查看")))?;
+        self.authorize(Action::Delete, &item.path.project)?;
+        let mut path = item.path.clone();
+        if let Some(name) = name {
+            path.rest = match path.rest.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/{name}"),
+                None => name.to_owned(),
+            };
+        }
+        let mut entry = item.record.entry.clone();
+        if session.snap.nodes.values().any(|n| n.entry.id == entry.id) {
+            entry.id = fsx::new_id();
+        }
+        let abs = self.layout.locate(&path, true)?;
+        fsx::rename_noreplace(&item.content, &abs).map_err(|source| match source.kind() {
+            io::ErrorKind::AlreadyExists => Error::Exists(format!(
+                "原位置已有文件 {}，没有覆盖，回收站里的内容也没动。可另外指定文件名恢复",
+                path.in_project()
+            )),
+            _ => Error::Io { context: format!("恢复到 {} 失败", abs.display()), source },
+        })?;
+        let node = self.commit(&mut session, None, path, entry)?;
+        self.layout.remove_trash_dir(&item.id);
+        Ok(self.info(&node))
+    }
+
+    // ---- 维护 ----
+
+    /// 丢掉索引，按存放路径里的内容重建。
+    pub fn reindex(&self) -> Result<Reindexed> {
+        let lock = self.layout.lock()?;
+        Index::delete(&self.index_file)?;
+        let session = self.begin_locked(lock)?;
+        let files = session.snap.nodes.len();
+        let (warnings, hidden): (Vec<_>, Vec<_>) =
+            session.snap.warnings.into_iter().partition(|w| self.can_view_warning(w));
+        Ok(Reindexed { files, warnings, hidden_warnings: hidden.len() })
+    }
+}
+
+fn trash_entry(id: &str, record: &TrashRecord, path: &StorePath) -> TrashEntry {
+    TrashEntry {
+        trash_id: id.to_owned(),
+        client: path.project.client.clone(),
+        project: path.project.name.clone(),
+        original: path.in_project(),
+        name: path.name().to_owned(),
+        size: record.entry.size,
+        tags: record.entry.tags.clone(),
+        deleted_at: record.deleted_at,
+        deleted_by: record.deleted_by.clone(),
+    }
+}
+
+fn clean_tags(tags: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags.iter().map(|t| t.trim()) {
+        let bad = tag.is_empty() || tag.chars().count() > 64 || tag.contains([',', '，']);
+        if bad || tag.chars().any(char::is_control) {
+            return Err(Error::Invalid(format!("标签 {tag:?} 不可用：要在 1 到 64 个字之间，不能有逗号或控制字符")));
+        }
+        if !out.iter().any(|t| t == tag) {
+            out.push(tag.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// 复制期间原文件又变了就不删，免得丢掉新内容。
+fn remove_source(path: &Path, copied: Stat) -> std::result::Result<(), String> {
+    let now = fs::symlink_metadata(path).map_err(|e| format!("原文件没有删除：{e}"))?;
+    if Stat::from(&now) != copied {
+        return Err("原文件在复制期间又有改动，没有删除".into());
+    }
+    fs::remove_file(path).map_err(|e| format!("原文件没有删除：{e}"))
+}
+
+fn matching_lines(text: &str, terms: &[&str]) -> Vec<(usize, String)> {
+    const MAX_LINES: usize = 3;
+    let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let lower = line.to_lowercase();
+            let at = terms.iter().filter_map(|t| lower.find(t.as_str())).min()?;
+            Some((i + 1, excerpt(line, lower[..at].chars().count())))
+        })
+        .take(MAX_LINES)
+        .collect()
+}
+
+/// 很长的行只取匹配处附近。
+fn excerpt(line: &str, at: usize) -> String {
+    const WIDTH: usize = 160;
+    let start = at.saturating_sub(40);
+    let mut out: String = line.chars().skip(start).take(WIDTH).collect();
+    if start > 0 {
+        out.insert(0, '…');
+    }
+    if line.chars().count() > start + WIDTH {
+        out.push('…');
+    }
+    out.trim().to_owned()
+}

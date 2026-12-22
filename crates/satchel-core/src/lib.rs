@@ -1,0 +1,30 @@
+//! Satchel 核心库：存放、索引、旧版本、回收站和权限。
+//!
+//! 所有操作都从 [`Satchel`] 进入，权限检查只在那里做。命令行以 [`Caller::agent`] 打开，
+//! 界面以 [`Caller::human`] 打开。存放路径里的文件和 JSON 是唯一依据，索引随时可以删掉重建。
+
+mod api;
+mod config;
+mod error;
+mod fsx;
+mod git;
+mod index;
+mod layout;
+mod names;
+mod project;
+mod scan;
+#[cfg(test)]
+mod tests;
+pub mod text;
+
+pub use api::{
+    Added, Caller, Changed, Destination, FileInfo, Filter, Hit, Input, NewFile, Opened, Registration, Reindexed,
+    Satchel, Scope, SearchResult, Status, Target, TrashEntry, Versions,
+};
+pub use config::{Config, Permissions};
+pub use error::{Error, Result};
+pub use index::TEXT_INDEX_LIMIT;
+pub use layout::{VERSION_SIZE_LIMIT, VersionRecord, keeps_versions};
+pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, Usage};
+pub use project::{Project, RepoRef};
+pub use scan::{EXTERNAL, Warning};

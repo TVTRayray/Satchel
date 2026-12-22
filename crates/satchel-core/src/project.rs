@@ -1,0 +1,176 @@
+//! 项目登记，以及由当前目录找到所属项目。
+
+use crate::{
+    error::{Error, IoContext, Result},
+    fsx::{self, FORMAT},
+    git,
+    layout::Layout,
+    names::{ProjectName, check_name},
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+const FILE: &str = ".project.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRef {
+    /// 代码目录；git 仓库记主工作树的位置。
+    pub dir: PathBuf,
+    /// 所有 worktree 共用的 git 目录；不是 git 仓库时没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_common_dir: Option<PathBuf>,
+}
+
+impl RepoRef {
+    pub(crate) fn from_dir(dir: &Path, layout: &Layout) -> Result<RepoRef> {
+        let real = dir.canonicalize().at("打开代码目录", dir)?;
+        if !real.is_dir() {
+            return Err(Error::Invalid(format!("{} 不是目录", real.display())));
+        }
+        let repo = match git::discover(&real) {
+            Some(repo) => RepoRef { dir: git::main_top(&repo), git_common_dir: Some(repo.common) },
+            None => RepoRef { dir: real, git_common_dir: None },
+        };
+        if layout.root.starts_with(&repo.dir) || repo.dir.starts_with(&layout.root) {
+            return Err(Error::Invalid(format!(
+                "代码目录 {} 与存放路径 {} 互相包含，不能登记",
+                repo.dir.display(),
+                layout.root.display()
+            )));
+        }
+        if repo.dir.to_str().is_none() {
+            return Err(Error::Invalid("代码目录的路径不是 UTF-8，无法登记".into()));
+        }
+        Ok(repo)
+    }
+
+    fn same(&self, other: &RepoRef) -> bool {
+        self.dir == other.dir || (self.git_common_dir.is_some() && self.git_common_dir == other.git_common_dir)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub name: ProjectName,
+    pub repos: Vec<RepoRef>,
+    pub registered_at: Timestamp,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProjectFile {
+    format: u32,
+    registered_at: Timestamp,
+    repos: Vec<RepoRef>,
+}
+
+pub(crate) struct Registry {
+    pub projects: Vec<Project>,
+    /// 读不出来的登记文件。
+    pub broken: Vec<String>,
+}
+
+impl Registry {
+    pub fn load(layout: &Layout) -> Result<Registry> {
+        let mut registry = Registry { projects: Vec::new(), broken: Vec::new() };
+        for client in real_dirs(&layout.root)? {
+            for name in real_dirs(&layout.root.join(&client))? {
+                let path = layout.root.join(&client).join(&name).join(FILE);
+                match fsx::read_json::<ProjectFile>(&path) {
+                    Ok(None) => {}
+                    Ok(Some(file)) => registry.projects.push(Project {
+                        name: ProjectName { client: client.clone(), name },
+                        repos: file.repos,
+                        registered_at: file.registered_at,
+                    }),
+                    Err(e) => registry.broken.push(e.to_string()),
+                }
+            }
+        }
+        registry.projects.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(registry)
+    }
+
+    pub fn get(&self, name: &ProjectName) -> Option<&Project> {
+        self.projects.iter().find(|p| &p.name == name)
+    }
+
+    /// 先按 git 仓库认（worktree 可以在任何位置），再按目录包含关系认，取最深的一个。
+    pub fn find(&self, dir: &Path) -> Result<Option<&Project>> {
+        if let Some(repo) = git::discover(dir) {
+            let found = self.matching(|r| r.git_common_dir.as_ref() == Some(&repo.common));
+            if !found.is_empty() {
+                return only(found, dir).map(Some);
+            }
+        }
+        for parent in dir.ancestors() {
+            let found = self.matching(|r| r.dir == parent);
+            if !found.is_empty() {
+                return only(found, dir).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    fn matching(&self, test: impl Fn(&RepoRef) -> bool) -> Vec<&Project> {
+        self.projects.iter().filter(|p| p.repos.iter().any(&test)).collect()
+    }
+
+    /// 登记项目；项目已存在时只追加代码目录。调用方要持有锁。
+    pub fn register(&self, layout: &Layout, name: &ProjectName, repos: Vec<RepoRef>) -> Result<Project> {
+        check_name("客户", &name.client)?;
+        check_name("项目", &name.name)?;
+        for repo in &repos {
+            if let Some(owner) = self.matching(|r| r.same(repo)).into_iter().find(|p| &p.name != name) {
+                return Err(Error::Exists(format!("{} 已经登记给项目 {}", repo.dir.display(), owner.name)));
+            }
+        }
+        let mut project = self.get(name).cloned().unwrap_or_else(|| Project {
+            name: name.clone(),
+            repos: Vec::new(),
+            registered_at: Timestamp::now(),
+        });
+        for repo in repos {
+            // 登记时还不是 git 仓库、后来 git init 的，重新登记一次就能补上 git 目录。
+            match project.repos.iter_mut().find(|r| r.same(&repo)) {
+                Some(known) => *known = repo,
+                None => project.repos.push(repo),
+            }
+        }
+        let dir = layout.project_dir(name)?;
+        let path = dir.join(FILE);
+        // 已有但读不出来的登记不能覆盖。
+        fsx::read_json::<ProjectFile>(&path)?;
+        let file = ProjectFile { format: FORMAT, registered_at: project.registered_at, repos: project.repos.clone() };
+        fsx::write_json(&layout.tmp(), &path, &file)?;
+        Ok(project)
+    }
+}
+
+fn only<'a>(found: Vec<&'a Project>, dir: &Path) -> Result<&'a Project> {
+    match found.as_slice() {
+        [one] => Ok(one),
+        many => Err(Error::Ambiguous(format!(
+            "{} 同时登记给了多个项目：{}。请用户检查这些项目目录里的 {FILE}",
+            dir.display(),
+            many.iter().map(|p| p.name.to_string()).collect::<Vec<_>>().join("、")
+        ))),
+    }
+}
+
+/// 不含符号链接和点开头的目录。
+fn real_dirs(dir: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound) => return Ok(vec![]),
+        other => other.at("读取目录", dir)?,
+    };
+    Ok(entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect())
+}
