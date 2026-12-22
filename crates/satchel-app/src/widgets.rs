@@ -155,9 +155,9 @@ mod tests {
     fn marks_follow_the_original_text() {
         let terms = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(term_ranges("Report 日报 report", &terms(&["REPORT", "日报"])), [0..6, 7..13, 14..20]);
-        assert!(term_ranges("abcd", &terms(&["abc", "bcd"])).into_iter().eq([(0..4)]));
+        assert_eq!(term_ranges("abcd", &terms(&["abc", "bcd"])), [Range { start: 0, end: 4 }]);
         // İ 的小写有两个字符。
-        assert!(term_ranges("İx", &terms(&["x"])).into_iter().eq([(2..3)]));
+        assert_eq!(term_ranges("İx", &terms(&["x"])), [Range { start: 2, end: 3 }]);
         assert!(term_ranges("abc", &terms(&[""])).is_empty());
     }
 }
