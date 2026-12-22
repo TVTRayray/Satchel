@@ -562,6 +562,37 @@ fn control_characters_cannot_forge_records() {
     assert!(Path::new(path.strip_suffix('\n').unwrap()).exists());
 }
 
+/// 每一行提示或错误都出自 satchel，外部起的名字伪造不出新的一行。
+#[test]
+fn control_characters_are_escaped_in_errors_too() {
+    let env = Env::new();
+    let one_line = |text: &str| {
+        assert!(text.contains("\\n提示：伪造"), "{text:?}");
+        assert!(!text.lines().any(|l| l.starts_with("提示：伪造")), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    };
+    // `read` 的两种报错：不是文本、太大。
+    let dir = env.dir("store/甲方/报表/日报/工作文档");
+    fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in [("图\n提示：伪造\u{1b}[2J.md", vec![0; 64]), ("大\n提示：伪造.md", vec![b'x'; 6 << 20])]
+    {
+        fs::write(dir.join(name), bytes).unwrap();
+        let (code, message) = env.fail("code", &["read", name]);
+        assert_eq!((code, message.lines().count()), (1, 1), "{message:?}");
+        one_line(&message);
+    }
+    // 损坏登记里的项目名，以及因此认不出当前项目时的报错。
+    let project = env.dir("store/甲方/坏\n提示：伪造\u{1b}[2J");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(".project.json"), "{").unwrap();
+    let out = env.run("code", &["project", "list"]);
+    let notes = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(notes.lines().count(), 1, "{notes:?}");
+    one_line(&notes);
+    one_line(&env.ok("code", &["status"]));
+    one_line(&env.fail("home", &["list"]).1);
+}
+
 #[test]
 fn alerts_go_to_stderr_from_any_command() {
     let env = Env::new();
@@ -622,7 +653,8 @@ fn reserved_names_and_leading_hyphens() {
         assert!(!out.status.success() && String::from_utf8(out.stderr).unwrap().contains("留给"));
     }
     // 帮助里写的两种写法确实可用。
-    assert!(env.ok("code", &["--help"]).contains("--name=-x.md"));
+    let help = env.ok("code", &["--help"]);
+    assert!(help.contains("--name=-x.md") && help.contains("处理好之前每次都会提示"));
     assert!(env.pipe("code", &["add", "-", "--name=-x.md"], b"x").status.success());
     assert_eq!(env.ok("code", &["read", "--", "-x.md"]), "x");
 }

@@ -1,6 +1,9 @@
 //! 文件系统小工具：暂存、原子写、不覆盖的改名。
 
-use crate::error::{Error, IoContext, Result};
+use crate::{
+    error::{Error, IoContext, Result},
+    names::printable,
+};
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -119,10 +122,11 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file.at("读取", path)?.read_to_end(&mut text).at("读取", path)?,
     };
-    let broken = |e| Error::Corrupt(format!("{} 的内容不正确：{e}", path.display()));
+    let shown = printable(&path.display().to_string());
+    let broken = |e| Error::Corrupt(format!("{shown} 的内容不正确：{e}"));
     let value: serde_json::Value = serde_json::from_slice(&text).map_err(broken)?;
     if value.get("format").and_then(|f| f.as_u64()).is_some_and(|f| f > FORMAT.into()) {
-        return Err(Error::BadRoot(format!("{} 由更新版本的 Satchel 写入，请升级后再用", path.display())));
+        return Err(Error::BadRoot(format!("{shown} 由更新版本的 Satchel 写入，请升级后再用")));
     }
     serde_json::from_value(value).map(Some).map_err(broken)
 }
@@ -132,6 +136,11 @@ pub(crate) fn aside_name(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".bad-{}", new_id()));
     path.with_file_name(name)
+}
+
+/// 是目录，而且不是指向目录的符号链接。
+pub(crate) fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// 目标已存在时返回 `AlreadyExists`，绝不覆盖。

@@ -1,3 +1,4 @@
+use crate::names::printable;
 use std::{io, path::Path, path::PathBuf};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -83,6 +84,7 @@ pub(crate) trait IoContext<T> {
 
 impl<T> IoContext<T> for io::Result<T> {
     fn at(self, action: &str, path: &Path) -> Result<T> {
-        self.map_err(|source| Error::Io { context: format!("{action} {} 失败", path.display()), source })
+        let shown = || printable(&path.display().to_string());
+        self.map_err(|source| Error::Io { context: format!("{action} {} 失败", shown()), source })
     }
 }

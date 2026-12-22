@@ -101,7 +101,7 @@ impl Swap<'_> {
             if untouched && fsx::exchange(&self.held, abs).is_err() {
                 return self.put_back(&self.held, abs);
             }
-            keep_in_trash(self.layout, self.path, &self.record.old, &self.held)?;
+            keep_in_trash(self.layout, &self.dir, self.path, &self.record.old, &self.held)?;
         }
         self.close();
         Ok(Outcome::ChangedOutside)
@@ -128,7 +128,7 @@ impl Swap<'_> {
             // 空缺期间外部又存了一份，以它为准。原内容一般已有基线，日志和大文件没有，要另外留下。
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if !self.layout.has_object(&self.record.old.hash, self.record.old.size) {
-                    keep_in_trash(self.layout, self.path, &self.record.old, &self.aside)?;
+                    keep_in_trash(self.layout, &self.dir, self.path, &self.record.old, &self.aside)?;
                 }
                 self.close();
                 Ok(Outcome::ChangedOutside)
@@ -142,7 +142,7 @@ impl Swap<'_> {
 
     fn put_back(&self, file: &Path, abs: &Path) -> Result<Outcome> {
         if fsx::rename_noreplace(file, abs).is_err() {
-            keep_in_trash(self.layout, self.path, &self.record.old, file)?;
+            keep_in_trash(self.layout, &self.dir, self.path, &self.record.old, file)?;
         }
         self.close();
         Ok(Outcome::ChangedOutside)
@@ -169,6 +169,13 @@ pub(crate) fn recover(layout: &Layout) -> Result<()> {
     let root = layout.swap();
     for found in fs::read_dir(&root).at("读取目录", &root)? {
         let dir = found.at("读取目录", &root)?.path();
+        // 只处理自己建的真实目录。符号链接会把下面的移动和删除带到存放路径外面。
+        let ours = dir.file_name().and_then(|n| n.to_str()).is_some_and(fsx::valid_id) && fsx::is_real_dir(&dir);
+        if !ours {
+            let message = format!("{} 不是 Satchel 建的目录，没有处理；请用户看过后移走", dir.display());
+            layout.add_alerts(&[Alert::new("", message)])?;
+            continue;
+        }
         if let Err(reason) = finish(layout, &dir) {
             // 不能删，也不能因此挡住所有命令；每次都提示，直到有人处理。
             let message = format!("有一次写入中断后无法收尾，内容还在 {}：{reason}", dir.display());
@@ -189,25 +196,26 @@ fn finish(layout: &Layout, dir: &Path) -> Result<()> {
         // 原文件已移走、新内容还没放进去：放回原位。
         let abs = layout.locate(&path, true)?;
         if fsx::rename_noreplace(&aside, &abs).is_err() {
-            recover_one(layout, &path, &record, &aside)?;
+            recover_one(layout, dir, &path, &record, &aside)?;
         }
     }
     if held.exists() {
-        recover_one(layout, &path, &record, &held)?;
+        recover_one(layout, dir, &path, &record, &held)?;
     }
     discard(dir).at("清理", dir)
 }
 
 /// 新内容（还没换进去）和已有基线的旧内容不必留；其余是外部保存的，必须留下。
-fn recover_one(layout: &Layout, path: &StorePath, record: &SwapRecord, file: &Path) -> Result<()> {
+fn recover_one(layout: &Layout, dir: &Path, path: &StorePath, record: &SwapRecord, file: &Path) -> Result<()> {
     let (hash, _) = fsx::hash_file(file).at("读取", file)?;
     if hash == record.new_hash || hash == record.old.hash {
         return Ok(());
     }
-    keep_in_trash(layout, path, &record.old, file)
+    keep_in_trash(layout, dir, path, &record.old, file)
 }
 
-fn keep_in_trash(layout: &Layout, path: &StorePath, old: &Entry, file: &Path) -> Result<()> {
+/// `dir` 是这次替换在 `.swap` 里的目录。
+fn keep_in_trash(layout: &Layout, dir: &Path, path: &StorePath, old: &Entry, file: &Path) -> Result<()> {
     // 外部把文件换成了符号链接之类，没有内容可留。
     if !fs::symlink_metadata(file).at("读取", file)?.is_file() {
         return Ok(());
@@ -232,7 +240,10 @@ fn keep_in_trash(layout: &Layout, path: &StorePath, old: &Entry, file: &Path) ->
         external: false,
         restoring_to: None,
     };
-    let id = layout.trash_file(file, &record, path.name())?;
+    // 沿用替换的编号：移入之前被杀的话，收尾时还是同一个条目，不会多出一个空的。
+    let own = dir.file_name().and_then(|n| n.to_str()).filter(|id| layout.trash_is_empty(id));
+    let id = own.map_or_else(fsx::new_id, str::to_owned);
+    layout.trash_file(file, &id, &record, path.name())?;
     layout.add_alerts(&[Alert::new(
         path.to_string(),
         format!("外部软件与 satchel 同时写入，外部的一份内容放进了回收站，编号 {id}"),

@@ -246,7 +246,7 @@ pub struct TrashList {
     pub unreadable: Vec<UnreadableTrash>,
 }
 
-/// 记录损坏、读不出来的回收站条目。内容没有丢，但不能用命令恢复。
+/// 读不出来的回收站条目：记录损坏，或目录被换成了符号链接。没有改动它，但不能用命令恢复。
 #[derive(Debug, Serialize)]
 pub struct UnreadableTrash {
     pub trash_id: String,
@@ -366,8 +366,9 @@ impl Satchel {
             return self.check_cross();
         }
         Err(Error::Denied(format!(
-            "不能写入其他项目：{project} 不是当前目录所属的项目{}。命令没有执行",
-            self.current.as_ref().map(|c| format!("（当前是 {}）", c.name)).unwrap_or_default()
+            "不能写入其他项目：{} 不是当前目录所属的项目{}。命令没有执行",
+            printable(&project.to_string()),
+            self.current.as_ref().map(|c| format!("（当前是 {}）", printable(&c.name.to_string()))).unwrap_or_default()
         )))
     }
 
@@ -438,11 +439,8 @@ impl Satchel {
         out.retain(|w| self.can_view_path(&w.path));
         if self.check_switch(Action::View).is_ok() && self.layout.has_alerts() {
             let _lock = self.layout.lock()?;
-            self.layout.update_alerts(|alerts| {
-                let (seen, rest) = std::mem::take(alerts).into_iter().partition(|a| self.can_view_path(&a.path));
-                *alerts = rest;
-                out.extend(seen.into_iter().map(|a| Warning { path: a.path, message: a.message, urgent: true }));
-            })?;
+            let taken = self.layout.take_alerts(|a| self.can_view_path(&a.path));
+            out.extend(taken.into_iter().map(|a| Warning { path: a.path, message: a.message, urgent: true }));
         }
         Ok(out)
     }
@@ -822,7 +820,7 @@ impl Satchel {
                 "{} 已存在，没有覆盖。请换个文件名，或用 satchel write 修改它",
                 printable(&path.in_project())
             )),
-            _ => Error::Io { context: format!("写入 {} 失败", to.display()), source },
+            _ => Error::Io { context: format!("写入 {} 失败", printable(&to.display().to_string())), source },
         })
     }
 
@@ -991,7 +989,8 @@ impl Satchel {
             external: false,
             restoring_to: None,
         };
-        let id = self.layout.trash_file(&abs, &record, node.path.name())?;
+        let id = fsx::new_id();
+        self.layout.trash_file(&abs, &id, &record, node.path.name())?;
         session.snap.nodes.remove(&record.path);
         session.snap.write_meta(&self.layout, &node.path.task_key())?;
         session.index.begin()?;
@@ -1029,7 +1028,8 @@ impl Satchel {
         let item: &TrashItem = found.ok_or_else(|| {
             match broken.iter().find(|b| b.id == trash_id && b.project.as_ref().is_none_or(visible)) {
                 Some(b) => Error::Corrupt(format!(
-                    "回收站条目 {trash_id} 的记录损坏，没有恢复。内容没有丢，请用户到 {} 里取",
+                    "回收站条目 {trash_id} 读不出来（记录损坏，或目录被换成了符号链接），没有恢复，也没有改动它。\
+                     请用户到 {} 里看",
                     b.dir.display()
                 )),
                 None => Error::NotFound(format!("回收站里没有编号 {trash_id:?}。可用 satchel trash 查看")),
@@ -1056,7 +1056,7 @@ impl Satchel {
                 "原位置已有文件 {}，没有覆盖，回收站里的内容也没动。可另外指定文件名恢复",
                 printable(&path.in_project())
             )),
-            _ => Error::Io { context: format!("恢复到 {} 失败", abs.display()), source },
+            _ => Error::Io { context: format!("恢复到 {} 失败", printable(&abs.display().to_string())), source },
         })?;
         fsx::checkpoint("restored");
         let node = self.commit(&mut session, None, path, entry)?;

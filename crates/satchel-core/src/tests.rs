@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
@@ -566,6 +566,97 @@ fn symlinks_do_not_lead_outside() {
     assert_eq!(fs::read_to_string(outside.join("工作文档/秘密.md")).unwrap(), "秘密");
 }
 
+/// 目录下的全部条目和文件内容，用来确认没有被动过。
+fn tree(dir: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        match entry.is_dir() {
+            true => out.extend(tree(&entry)),
+            false => out.push((entry.clone(), fs::read_to_string(&entry).ok())),
+        }
+        out.push((entry, None));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn links_in_the_swap_directory_are_not_followed() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    // 借一次真实的中断得到合格的记录，再把整个目录搬到外面，只留一个链接。
+    hook::set(|step| assert_ne!(step, "swapped", "模拟被杀"));
+    killed_at(&f, "swapped", |s| drop(s.write(&target("a.md"), Input::Reader(&mut "二".as_bytes()))));
+    let swap = f.dir("store/.swap");
+    let real = fs::read_dir(&swap).unwrap().next().unwrap().unwrap().path();
+    let outside = f.dir("outside");
+    fs::rename(&real, &outside).unwrap();
+    fs::write(outside.join("held"), "外面的文件").unwrap();
+    fs::write(outside.join("aside"), "外面的另一个").unwrap();
+    symlink(&outside, &real).unwrap();
+    // 名字不像编号的目录和普通文件也不是自己建的。
+    fs::create_dir(swap.join("别人的")).unwrap();
+    fs::write(swap.join("别人的/held"), "别人的").unwrap();
+    fs::write(swap.join("bbbbbbbbbbbb"), "文件").unwrap();
+    let before = (tree(&outside), tree(&swap));
+    for _ in 0..2 {
+        let s = f.agent();
+        s.list(&Filter::default()).unwrap();
+        let alerts = f.alerts(&s);
+        assert_eq!(alerts.iter().filter(|a| a.contains("没有处理")).count(), 3, "{alerts:?}");
+        assert!(s.trash(&Scope::Current).unwrap().entries.is_empty());
+        assert_eq!((tree(&outside), tree(&swap)), before);
+    }
+}
+
+#[test]
+fn links_in_the_trash_are_not_followed() {
+    for whole in [true, false] {
+        let f = Fixture::new();
+        f.add("a.md", "一");
+        let id = f.agent().delete(&target("a.md")).unwrap().trash_id;
+        let linked = match whole {
+            true => f.dir("store/.trash").join(&id),
+            false => f.dir("store/.trash").join(&id).join("file"),
+        };
+        let outside = f.dir("outside");
+        fs::rename(&linked, &outside).unwrap();
+        symlink(&outside, &linked).unwrap();
+        let before = tree(&outside);
+        let list = f.agent().trash(&Scope::Current).unwrap();
+        assert_eq!((list.entries.len(), list.unreadable.len()), (0, 1), "whole={whole}");
+        assert_eq!(code(f.agent().restore(&id, None)), "corrupt");
+        assert_eq!(tree(&outside), before);
+        assert!(f.names().is_empty() && linked.is_symlink());
+    }
+}
+
+#[test]
+fn internal_places_replaced_by_links_are_refused() {
+    for name in [".tmp", ".swap", ".trash", ".versions", ".versions/objects", ".versions/files", ".lock"] {
+        let f = Fixture::new();
+        f.add("a.md", "一");
+        let (place, outside) = (f.dir("store").join(name), f.dir("outside"));
+        fs::create_dir(&outside).unwrap();
+        match place.is_dir() {
+            true => {
+                fs::rename(&place, outside.join("x")).unwrap();
+                symlink(outside.join("x"), &place).unwrap();
+            }
+            // 断开的链接：跟过去就会在外面建出文件。
+            false => {
+                fs::remove_file(&place).unwrap();
+                symlink(outside.join("x"), &place).unwrap();
+            }
+        }
+        let before = tree(&outside);
+        let result =
+            f.open(Caller::agent("Claude").unwrap(), Some(&f.dir("code"))).and_then(|s| s.list(&Filter::default()));
+        assert!(result.is_err(), "{name}");
+        assert_eq!(tree(&outside), before, "{name}");
+    }
+}
+
 #[test]
 fn unsuitable_roots_are_refused() {
     let f = Fixture::new();
@@ -788,6 +879,76 @@ fn killed_during_a_swap_loses_nothing() {
 }
 
 #[test]
+fn external_save_while_the_place_is_empty_wins() {
+    // 没有交换功能时，原文件移走之后、新内容放入之前，原位置是空的。
+    for killed in [false, true] {
+        for (in_place, name) in [(true, "a.md"), (false, "a.md"), (true, "a.log"), (false, "a.log")] {
+            let f = Fixture::new();
+            let file = f.add(name, "原来").path;
+            hook::disable_exchange();
+            hook::set(move |step| {
+                if step == "moved-aside" {
+                    assert!(!file.exists());
+                    match in_place {
+                        true => fs::write(&file, "外部保存").unwrap(),
+                        false => editor_save(&file, "外部保存"),
+                    }
+                    assert!(!killed, "模拟被杀");
+                }
+            });
+            if killed {
+                killed_at(&f, "moved-aside", |s| {
+                    let _ = s.write(&target(name), Input::Reader(&mut "agent 写入".as_bytes()));
+                });
+            } else {
+                let result = f.write(name, "agent 写入");
+                hook::clear();
+                assert_eq!(code(result), "busy");
+            }
+            let case = format!("{name} in_place={in_place} killed={killed}");
+            assert_eq!(f.content(name, None), "外部保存", "{case}");
+            // 日志不留旧版本；被杀后收尾时，被外部覆盖掉的旧日志也就不再留。
+            let kept: &[&str] = if killed && name == "a.log" { &["外部保存"] } else { &["原来", "外部保存"] };
+            assert_eq!(everything(&f, name), kept, "{case}");
+            assert!(swap_is_empty(&f), "{case}");
+        }
+    }
+}
+
+#[test]
+fn killed_while_keeping_an_external_copy_leaves_no_empty_entry() {
+    let f = Fixture::new();
+    let file = f.add("a.md", "原来").path;
+    hook::set(move |step| match step {
+        "swap-ready" => editor_save(&file, "外部1"),
+        "swapped" => editor_save(&file, "外部2"),
+        "trash-recorded" => panic!("模拟被杀"),
+        _ => {}
+    });
+    killed_at(&f, "trash-recorded", |s| {
+        let _ = s.write(&target("a.md"), Input::Reader(&mut "agent 写入".as_bytes()));
+    });
+    let left = || fs::read_dir(f.dir("store/.trash")).unwrap().count();
+    assert_eq!(left(), 1);
+    assert_eq!(everything(&f, "a.md"), ["原来", "外部1", "外部2"]);
+    assert_eq!(left(), 1);
+
+    // 连记录都没来得及写的：确实是空的才清掉，有任何东西都留着并提示。
+    let trash = f.dir("store/.trash");
+    for id in ["bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"] {
+        fs::create_dir_all(trash.join(id).join("file")).unwrap();
+    }
+    fs::write(trash.join("cccccccccccc/file/x"), "内容").unwrap();
+    fs::write(trash.join("dddddddddddd/x"), "内容").unwrap();
+    let mut unreadable: Vec<_> =
+        f.agent().trash(&Scope::Current).unwrap().unreadable.into_iter().map(|b| b.trash_id).collect();
+    unreadable.sort();
+    assert_eq!(unreadable, ["cccccccccccc", "dddddddddddd"]);
+    assert!(!trash.join("bbbbbbbbbbbb").exists());
+    assert!(trash.join("cccccccccccc/file/x").exists() && trash.join("dddddddddddd/x").exists());
+}
+
+#[test]
 fn killed_while_clearing_a_swap_leaves_nothing_behind() {
     for exchange in [true, false] {
         for nth in 1..=3 {
@@ -894,6 +1055,57 @@ fn alerts_wait_for_someone_who_may_see_them() {
     // 只说一次。
     ours.list(&Filter::default()).unwrap();
     assert!(f.alerts(&ours).is_empty());
+}
+
+#[test]
+fn unusable_alert_file_neither_blocks_nor_loses_alerts() {
+    let newer = "{\"format\": 2, \"alerts\": [], \"以后的字段\": 1}";
+    type Spoil = fn(&Path, &str);
+    let cases: [(&str, Spoil); 4] = [
+        ("更新版本", |p, text| fs::write(p, text).unwrap()),
+        ("无权限", |p, text| {
+            fs::write(p, text).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+        }),
+        ("目录", |p, _| fs::create_dir(p).unwrap()),
+        ("符号链接", |p, text| {
+            fs::write(p.with_file_name("../外面.json"), text).unwrap();
+            symlink("../外面.json", p).unwrap();
+        }),
+    ];
+    for (case, spoil) in cases {
+        let f = Fixture::new();
+        let other = || f.open(Caller::agent("Pi").unwrap(), Some(&f.dir("other"))).unwrap();
+        f.add("a.md", "一");
+        f.add("run.log", "日志");
+        let file = f.dir("store/.alerts.json");
+        spoil(&file, newer);
+        let before = (fs::symlink_metadata(&file).unwrap().ino(), fs::symlink_metadata(&file).unwrap().mode());
+        fs::remove_file(f.disk("工作文档/a.md")).unwrap();
+        fs::remove_file(f.disk("日志临时/run.log")).unwrap();
+
+        // 别的项目先扫描到：命令照常成功，看不到的提示仍替有权看的人留着。
+        let theirs = other();
+        theirs.list(&Filter::default()).unwrap();
+        let seen = f.alerts(&theirs);
+        assert!(seen.len() == 1 && seen[0].contains("没能取出"), "{case}: {seen:?}");
+        let ours = f.agent();
+        assert!(ours.list(&Filter::default()).unwrap().is_empty());
+        let seen = f.alerts(&ours);
+        assert_eq!(seen.len(), 3, "{case}: {seen:?}");
+        for part in ["没能取出", "a.md 已被外部删除", "run.log 已被外部删除"] {
+            assert!(seen.iter().any(|a| a.contains(part)), "{case}: {seen:?}");
+        }
+        // 事件只说一次；文件没人处理就继续提醒。
+        ours.list(&Filter::default()).unwrap();
+        assert_eq!(f.alerts(&ours).len(), 1, "{case}");
+
+        let after = (fs::symlink_metadata(&file).unwrap().ino(), fs::symlink_metadata(&file).unwrap().mode());
+        assert_eq!(after, before, "{case}：原文件要保留不动");
+        if case == "更新版本" || case == "符号链接" {
+            assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+        }
+    }
 }
 
 #[test]

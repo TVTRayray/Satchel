@@ -5,7 +5,7 @@
 //!   .satchel.json              标记这是 Satchel 的存放目录
 //!   .lock  .tmp/               进程锁；写到一半的文件
 //!   .swap/                     正在替换的文件，中断后据此收尾
-//!   .alerts.json               还没告诉有权看到的人的事件
+//!   .alerts.json               还没告诉有权看到的人的事件；它不能用时另记在 .alerts-more.json
 //!   .versions/objects/ab/<哈希>  每份内容存一次：既是当前内容的基线，也是旧版本
 //!   .versions/files/<编号>.json 每个文件的版本记录
 //!   .trash/<编号>/entry.json, file/<文件名>
@@ -17,18 +17,22 @@ use crate::{
     error::{Error, IoContext, Result},
     fsx::{self, FORMAT, Staged},
     git,
-    names::{ProjectName, StorePath, is_log},
+    names::{ProjectName, StorePath, is_log, printable},
 };
 use jiff::Timestamp;
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions, Permissions, TryLockError},
     io,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+/// 平时只用第一个。它读不了或由更新版本写入时不动它，改记到第二个里。
+const ALERT_FILES: [&str; 2] = [".alerts.json", ".alerts-more.json"];
 
 /// 超过这个大小的文件不留版本。
 pub const VERSION_SIZE_LIMIT: u64 = 50 * 1024 * 1024;
@@ -215,12 +219,8 @@ impl Layout {
 
     // ---- 一次性事件 ----
 
-    fn alerts_path(&self) -> PathBuf {
-        self.root.join(".alerts.json")
-    }
-
     pub fn has_alerts(&self) -> bool {
-        self.alerts_path().exists()
+        ALERT_FILES.iter().any(|name| fs::symlink_metadata(self.root.join(name)).is_ok())
     }
 
     /// 要在造成事件的改动落盘之前调用，这样中途被杀也不会漏掉；重复的只记一次。
@@ -228,18 +228,30 @@ impl Layout {
         if new.is_empty() {
             return Ok(());
         }
-        self.update_alerts(|alerts| {
+        let add = |alerts: &mut Vec<Alert>| {
             for alert in new {
                 if !alerts.contains(alert) {
                     alerts.push(alert.clone());
                 }
             }
-        })
+        };
+        self.update_alerts(ALERT_FILES[0], add).or_else(|_| self.update_alerts(ALERT_FILES[1], add))
     }
 
-    /// 调用方要持有锁。
-    pub fn update_alerts(&self, change: impl FnOnce(&mut Vec<Alert>)) -> Result<()> {
-        let path = self.alerts_path();
+    /// 取走 `wanted` 选中的，其余留下。读不了的文件保留原样，换成一条说明。调用方要持有锁。
+    pub fn take_alerts(&self, wanted: impl Fn(&Alert) -> bool) -> Vec<Alert> {
+        let mut out = Vec::new();
+        for name in ALERT_FILES {
+            let taken = self.update_alerts(name, |alerts| out.extend(alerts.extract_if(.., |a| wanted(a))));
+            if let Err(e) = taken {
+                out.push(Alert::new("", format!("有提示没能取出，文件保留未动：{e}")));
+            }
+        }
+        out
+    }
+
+    fn update_alerts(&self, name: &str, change: impl FnOnce(&mut Vec<Alert>)) -> Result<()> {
+        let path = self.root.join(name);
         let mut alerts = match fsx::read_json::<AlertFile>(&path) {
             // 提示文件本身坏了：留给人看，不能因此挡住所有命令。
             Err(Error::Corrupt(message)) => {
@@ -262,7 +274,10 @@ impl Layout {
     /// 独占整个存放路径。进程退出或被杀时由系统释放。
     pub fn lock(&self) -> Result<File> {
         let path = self.root.join(".lock");
-        let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path).at("打开锁文件", &path)?;
+        // 不跟随符号链接，否则会在别处建出文件。
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false).custom_flags(OFlags::NOFOLLOW.bits() as i32);
+        let file = options.open(&path).at("打开锁文件", &path)?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
@@ -422,10 +437,15 @@ impl Layout {
             let Some(id) = entry_dir.file_name().and_then(|n| n.to_str()).filter(|n| fsx::valid_id(n)) else {
                 continue;
             };
+            // 目录被换成符号链接时不能跟着走，否则恢复会移动存放路径外的文件。
+            if [&entry_dir, &entry_dir.join("file")].iter().any(|p| p.is_symlink()) {
+                broken.push(BrokenTrash { id: id.to_owned(), project: None, dir: entry_dir });
+                continue;
+            }
             let record = match fsx::read_json::<TrashRecord>(&entry_dir.join("entry.json")) {
                 Ok(Some(record)) if fsx::valid_id(&record.entry.id) => record,
-                // 新建条目时中断，内容还没移进来。
-                Ok(None) if !entry_dir.join("file").exists() => continue,
+                // 新建条目时中断，既没有记录也没有内容。
+                Ok(None) if self.trash_is_empty(id) && fs::remove_dir(&entry_dir).is_ok() => continue,
                 _ => {
                     broken.push(BrokenTrash { id: id.to_owned(), project: guess_project(&entry_dir), dir: entry_dir });
                     continue;
@@ -450,32 +470,43 @@ impl Layout {
     }
 
     /// 先写记录再移入文件，中断在任何一步都能看出文件在哪。
-    pub fn trash_file(&self, file: &Path, record: &TrashRecord, name: &str) -> Result<String> {
-        let (id, content) = self.new_trash_dir(name)?;
-        let dir = self.root.join(".trash").join(&id);
+    pub fn trash_file(&self, file: &Path, id: &str, record: &TrashRecord, name: &str) -> Result<()> {
+        let content = self.new_trash_dir(id, name)?;
+        let dir = self.root.join(".trash").join(id);
         let moved = fsx::write_json(&self.tmp(), &dir.join("entry.json"), record)
+            .inspect(|()| fsx::checkpoint("trash-recorded"))
             .and_then(|()| fs::rename(file, &content).at("移入回收站", file));
         if let Err(e) = moved {
-            self.remove_trash_dir(&id);
+            self.remove_trash_dir(id);
             return Err(e);
         }
-        Ok(id)
+        Ok(())
+    }
+
+    /// 条目不存在，或里面没有内容。靠删空目录来判断：只要有任何东西就删不掉，也就不算空。
+    pub fn trash_is_empty(&self, id: &str) -> bool {
+        let dir = self.root.join(".trash").join(id);
+        let gone = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+        match fs::symlink_metadata(&dir) {
+            Ok(m) => m.is_dir() && fs::remove_dir(dir.join("file")).map_or_else(gone, |()| true),
+            Err(e) => gone(e),
+        }
     }
 
     /// 文件已经被外部删除，用基线补一份。
     pub fn trash_object(&self, record: &TrashRecord, name: &str) -> Result<()> {
         let staged = self.stage_object(&record.entry.hash)?;
-        let (id, content) = self.new_trash_dir(name)?;
+        let id = fsx::new_id();
+        let content = self.new_trash_dir(&id, name)?;
         fs::rename(&staged.path, &content).at("移入回收站", &content)?;
         staged.placed();
         fsx::write_json(&self.tmp(), &self.root.join(".trash").join(&id).join("entry.json"), record)
     }
 
-    fn new_trash_dir(&self, name: &str) -> Result<(String, PathBuf)> {
-        let id = fsx::new_id();
-        let files = self.root.join(".trash").join(&id).join("file");
+    fn new_trash_dir(&self, id: &str, name: &str) -> Result<PathBuf> {
+        let files = self.root.join(".trash").join(id).join("file");
         fs::create_dir_all(&files).at("新建目录", &files)?;
-        Ok((id, files.join(name)))
+        Ok(files.join(name))
     }
 
     /// 只在内容已移走，或内容另有保存时调用。
@@ -494,11 +525,12 @@ fn guess_project(entry_dir: &Path) -> Option<ProjectName> {
 
 fn check_real_dir(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir).at("读取目录", dir)?;
+    let shown = printable(&dir.display().to_string());
     if meta.is_symlink() {
-        return Err(Error::Invalid(format!("{} 是符号链接，可能指向存放路径之外，已拒绝", dir.display())));
+        return Err(Error::Invalid(format!("{shown} 是符号链接，可能指向存放路径之外，已拒绝")));
     }
     if !meta.is_dir() {
-        return Err(Error::Exists(format!("{} 已存在且不是目录", dir.display())));
+        return Err(Error::Exists(format!("{shown} 已存在且不是目录")));
     }
     Ok(())
 }

@@ -380,7 +380,7 @@ fn read(satchel: &Satchel, a: ReadArgs) -> Result<Output> {
     if a.raw {
         return Ok(Output::Raw(Box::new(opened.handle)));
     }
-    let hint = format!("可加 --raw 原样输出，或直接打开 {}", opened.file.path.display());
+    let hint = format!("可加 --raw 原样输出，或直接打开 {}", printable(&opened.file.path.display().to_string()));
     if opened.size > READ_LIMIT {
         return Err(Error::Invalid(format!(
             "文件有 {}，超过 {}，没有输出。{hint}",
@@ -530,7 +530,8 @@ fn project_text(p: &Project) -> String {
 }
 
 fn broken_projects_text(broken: &[BrokenProject]) -> String {
-    broken.iter().map(|b| format!("\n提示：{} 的登记读不出来：{}", b.name, printable(&b.message))).collect()
+    let line = |b: &BrokenProject| printable(&format!("提示：{} 的登记读不出来：{}", b.name, b.message));
+    broken.iter().map(|b| format!("\n{}", line(b))).collect()
 }
 
 fn broken_projects_json(broken: &[BrokenProject]) -> Value {
@@ -540,7 +541,7 @@ fn broken_projects_json(broken: &[BrokenProject]) -> Value {
 fn unreadable_trash_text(broken: &[UnreadableTrash]) -> String {
     let line = |b: &UnreadableTrash| {
         format!(
-            "\n提示：回收站条目 {} 的记录损坏，不能用命令恢复；内容没有丢，在 {} 里",
+            "\n提示：回收站条目 {} 读不出来（记录损坏，或目录被换成了符号链接），不能用命令恢复；没有改动它，在 {}",
             b.trash_id,
             b.directory.display()
         )

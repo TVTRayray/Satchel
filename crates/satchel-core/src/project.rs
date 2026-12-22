@@ -5,7 +5,7 @@ use crate::{
     fsx::{self, FORMAT},
     git,
     layout::Layout,
-    names::{ProjectName, check_name},
+    names::{ProjectName, check_name, printable},
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -134,7 +134,11 @@ impl Registry {
         check_name("项目", &name.name)?;
         for repo in &repos {
             if let Some(owner) = self.matching(|r| r.same(repo)).into_iter().find(|p| &p.name != name) {
-                return Err(Error::Exists(format!("{} 已经登记给项目 {}", repo.dir.display(), owner.name)));
+                return Err(Error::Exists(format!(
+                    "{} 已经登记给项目 {}",
+                    repo.dir.display(),
+                    printable(&owner.name.to_string())
+                )));
             }
         }
         let mut project = self.get(name).cloned().unwrap_or_else(|| Project {
@@ -166,7 +170,7 @@ fn only<'a>(found: Vec<&'a Project>, dir: &Path) -> Result<&'a Project> {
         many => Err(Error::Ambiguous(format!(
             "{} 同时登记给了多个项目：{}。请用户检查这些项目目录里的 {FILE}",
             dir.display(),
-            many.iter().map(|p| p.name.to_string()).collect::<Vec<_>>().join("、")
+            many.iter().map(|p| printable(&p.name.to_string())).collect::<Vec<_>>().join("、")
         ))),
     }
 }
