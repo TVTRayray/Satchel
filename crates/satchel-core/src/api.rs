@@ -987,7 +987,7 @@ fn clean_tags(tags: &[String]) -> Result<Vec<String>> {
 }
 
 /// 复制期间原文件又变了就不删，免得丢掉新内容。
-fn remove_source(path: &Path, copied: Stat) -> std::result::Result<(), String> {
+fn remove_source(path: &Path, copied: Stat) -> Result<(), String> {
     let now = fs::symlink_metadata(path).map_err(|e| format!("原文件没有删除：{e}"))?;
     if Stat::from(&now) != copied {
         return Err("原文件在复制期间又有改动，没有删除".into());

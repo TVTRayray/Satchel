@@ -426,15 +426,20 @@ fn sync_index(layout: &Layout, index: &Index, snap: &Snapshot, rows: &HashMap<St
         .iter()
         .filter(|(path, node)| !rows.get(*path).is_some_and(|r| r.stat == Some(node.stat) && r.entry == node.entry))
         .collect();
-    if gone.is_empty() && stale.is_empty() {
-        return Ok(());
+    if !gone.is_empty() {
+        index.begin()?;
+        for path in gone {
+            index.remove(path)?;
+        }
+        index.commit()?;
     }
-    index.begin()?;
-    for path in gone {
-        index.remove(path)?;
+    // 分批提交：首次建索引可能要几十秒，中途被打断时下次能接着做。
+    for batch in stale.chunks(200) {
+        index.begin()?;
+        for (path, node) in batch {
+            index.put(node, &layout.root.join(path))?;
+        }
+        index.commit()?;
     }
-    for (path, node) in stale {
-        index.put(node, &layout.root.join(path))?;
-    }
-    index.commit()
+    Ok(())
 }

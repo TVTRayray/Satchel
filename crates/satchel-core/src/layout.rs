@@ -171,7 +171,9 @@ impl Layout {
                 Ok(()) => return Ok(file),
                 Err(TryLockError::Error(e)) => return Err(e).at("锁定", &path),
                 Err(TryLockError::WouldBlock) if start.elapsed() > LOCK_TIMEOUT => {
-                    return Err(Error::Busy("另一个 Satchel 进程占用存放目录超过 30 秒，请稍后重试".into()));
+                    return Err(Error::Busy(
+                        "另一个 Satchel 进程占用存放目录超过 30 秒，可能在重建索引，请稍后重试".into(),
+                    ));
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             }

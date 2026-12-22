@@ -1,0 +1,623 @@
+//! 用编译出的 `satchel` 做端到端测试。每个测试都有自己的临时 HOME、XDG 目录和虚构仓库。
+
+use serde_json::Value;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+struct Env {
+    tmp: TempDir,
+}
+
+impl Env {
+    /// 仓库 `code` 登记为 `甲方/报表`，另有 worktree `wt/报表-修复`；`other` 登记为 `乙方/接口`。
+    fn new() -> Env {
+        let env = Env { tmp: tempfile::tempdir().unwrap() };
+        for dir in ["home", "config/satchel", "data", "store", "code/src/deep", "other", "wt"] {
+            fs::create_dir_all(env.dir(dir)).unwrap();
+        }
+        env.permissions("");
+        for repo in ["code", "other"] {
+            env.git(repo, &["init", "-q", "-b", "main"]);
+            fs::write(env.dir(repo).join("README.md"), "虚构仓库\n").unwrap();
+            fs::write(env.dir(repo).join(".gitignore"), "/target\n").unwrap();
+            env.git(repo, &["add", "."]);
+            env.git(repo, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init"]);
+        }
+        env.git("code", &["worktree", "add", "-q", "../wt/报表-修复"]);
+        env.ok("code", &["project", "register", "--client", "甲方", "--name", "报表"]);
+        env.ok("other", &["project", "register", "--client", "乙方", "--name", "接口"]);
+        env
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap().join(name)
+    }
+
+    fn permissions(&self, lines: &str) {
+        let text = format!("root = {:?}\n[permissions]\n{lines}\n", self.dir("store"));
+        fs::write(self.dir("config/satchel/config.toml"), text).unwrap();
+    }
+
+    fn command(&self, cwd: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_satchel"));
+        command
+            .args(args)
+            .current_dir(self.dir(cwd))
+            .env("HOME", self.dir("home"))
+            .env("XDG_CONFIG_HOME", self.dir("config"))
+            .env("XDG_DATA_HOME", self.dir("data"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, cwd: &str, args: &[&str]) -> Output {
+        self.command(cwd, args).output().unwrap()
+    }
+
+    fn ok(&self, cwd: &str, args: &[&str]) -> String {
+        let out = self.run(cwd, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json(&self, cwd: &str, args: &[&str]) -> Value {
+        serde_json::from_str(&self.ok(cwd, &[args, &["--json"]].concat())).unwrap()
+    }
+
+    /// 返回退出码和错误文字，并确认标准输出为空。
+    fn fail(&self, cwd: &str, args: &[&str]) -> (i32, String) {
+        let out = self.run(cwd, args);
+        assert!(!out.status.success(), "{args:?} 本应失败");
+        assert!(out.stdout.is_empty(), "{args:?} 失败时不应有输出");
+        (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    fn pipe(&self, cwd: &str, args: &[&str], input: &[u8]) -> Output {
+        let mut child = self
+            .command(cwd, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 被拒绝的命令不读标准输入，这里写失败是正常的。
+        let _ = child.stdin.take().unwrap().write_all(input);
+        child.wait_with_output().unwrap()
+    }
+
+    fn put(&self, cwd: &str, name: &str, content: &[u8]) {
+        let out = self.pipe(cwd, &["add", "-", "--name", name, "--task", "日报"], content);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn git(&self, cwd: &str, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(self.dir(cwd))
+            .env("HOME", self.dir("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// 一个目录下所有文件的路径和内容（`skip` 开头的除外），用来确认什么都没变。
+    fn snapshot(&self, dir: &str, skip: &[&str]) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                match entry.file_type().unwrap().is_dir() {
+                    true => walk(&entry.path(), out),
+                    false => out.push((entry.path(), fs::read(entry.path()).unwrap())),
+                }
+            }
+        }
+        let root = self.dir(dir);
+        let mut out = Vec::new();
+        walk(&root, &mut out);
+        out.retain(|(p, _)| !skip.iter().any(|s| p.strip_prefix(&root).unwrap().starts_with(s)));
+        out.sort();
+        out
+    }
+}
+
+fn names(value: &Value, key: &str) -> Vec<String> {
+    let mut names: Vec<String> =
+        value[key].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect();
+    names.sort();
+    names
+}
+
+// ---- 需求第 10 节 ----
+
+/// 第 1 条
+#[test]
+fn stores_from_repo_and_worktree_without_touching_git() {
+    let env = Env::new();
+    for dir in ["code", "wt/报表-修复"] {
+        fs::write(env.dir(dir).join("口径说明.md"), "草稿\n").unwrap();
+        fs::create_dir_all(env.dir(dir).join("target")).unwrap();
+        fs::write(env.dir(dir).join("target/x.o"), "x").unwrap();
+    }
+    let status = |dir| env.git(dir, &["status", "--porcelain", "--ignored"]);
+    let before = (status("code"), status("wt/报表-修复"));
+    let index = fs::read(env.dir("code/.git/index")).unwrap();
+    let tree = env.snapshot("code", &[]);
+
+    env.ok("code/src/deep", &["add", "../../口径说明.md", "--task", "日报"]);
+    env.ok("wt/报表-修复", &["add", "口径说明.md", "--task", "修复"]);
+    for task in ["日报", "修复"] {
+        let stored = env.dir("store/甲方/报表").join(task).join("工作文档/口径说明.md");
+        assert_eq!(fs::read_to_string(stored).unwrap(), "草稿\n");
+    }
+    // 其余命令同样不碰仓库。
+    env.ok("code", &["search", "草稿"]);
+    env.ok("code", &["rm", "日报/工作文档/口径说明.md"]);
+    env.ok("code", &["reindex"]);
+    assert!(fs::read(env.dir("code/.git/index")).unwrap() == index);
+    assert!(env.snapshot("code", &[]) == tree);
+    assert_eq!((status("code"), status("wt/报表-修复")), before);
+}
+
+/// 第 3 条：外部软件改完后能恢复上一版
+#[test]
+fn external_edit_can_be_reverted() {
+    let env = Env::new();
+    env.put("code", "a.md", "第一版\n".as_bytes());
+    let path = env.ok("code", &["path", "a.md"]);
+    fs::write(path.trim(), "外部改动\n").unwrap();
+    assert_eq!(env.ok("code", &["read", "a.md"]), "外部改动\n");
+    let versions = env.json("code", &["versions", "a.md"]);
+    assert_eq!(versions["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(env.ok("code", &["read", "a.md", "--version", "1"]), "第一版\n");
+    env.ok("code", &["revert", "a.md", "--to", "1"]);
+    assert_eq!(fs::read_to_string(path.trim()).unwrap(), "第一版\n");
+    assert_eq!(env.ok("code", &["read", "a.md", "--version", "2"]), "外部改动\n");
+}
+
+/// 第 4 条
+#[test]
+fn deleted_file_is_restored_in_place() {
+    let env = Env::new();
+    let content = [0u8, 159, 146, 150, 13, 10, 255];
+    env.put("code", "数据.bin", &content);
+    let path = env.ok("code", &["path", "数据.bin"]);
+    let id = env.json("code", &["rm", "数据.bin"])["deleted"][0]["trash_id"].as_str().unwrap().to_owned();
+    assert!(!Path::new(path.trim()).exists());
+    assert_eq!(names(&env.json("code", &["trash"]), "trash"), ["数据.bin"]);
+    env.ok("code", &["restore", &id]);
+    assert_eq!(fs::read(path.trim()).unwrap(), content);
+    assert!(names(&env.json("code", &["trash"]), "trash").is_empty());
+}
+
+/// 第 5 条
+#[test]
+fn deleting_the_index_loses_nothing() {
+    let env = Env::new();
+    env.put("code", "a.md", b"one");
+    env.pipe("code", &["write", "a.md"], b"two");
+    env.ok("code", &["tag", "a.md", "--add", "报表,待执行"]);
+    env.put("code", "b.md", b"gone");
+    env.ok("code", &["rm", "b.md"]);
+    let state = || {
+        [&["list"][..], &["versions", "a.md"], &["trash"], &["project", "list"], &["search", "two"]]
+            .map(|args| env.json("code", args))
+    };
+    let before = state();
+    assert_eq!(before[0]["files"][0]["tags"], serde_json::json!(["报表", "待执行"]));
+    fs::remove_dir_all(env.dir("data/satchel")).unwrap();
+    assert_eq!(state(), before);
+    env.ok("code", &["reindex"]);
+    assert_eq!(state(), before);
+}
+
+/// 第 6 条里核心库负责的部分：复制到别处并改配置后仍可用
+#[test]
+fn copied_store_works_after_changing_the_root() {
+    let env = Env::new();
+    env.put("code", "a.md", b"one");
+    env.pipe("code", &["write", "a.md"], b"two");
+    let moved = env.dir("moved");
+    assert!(Command::new("cp").arg("-r").arg(env.dir("store")).arg(&moved).status().unwrap().success());
+    fs::remove_dir_all(env.dir("store")).unwrap();
+    fs::write(env.dir("config/satchel/config.toml"), format!("root = {moved:?}\n")).unwrap();
+    assert_eq!(env.ok("code", &["read", "a.md", "--version", "1"]), "one");
+    assert!(env.ok("code", &["path", "a.md"]).starts_with(moved.to_str().unwrap()));
+}
+
+/// 第 8 条
+#[test]
+fn each_switch_blocks_its_commands_and_changes_nothing() {
+    let env = Env::new();
+    env.put("code", "a.md", b"one");
+    env.pipe("code", &["write", "a.md"], b"two");
+    env.put("code", "old.md", b"old");
+    env.put("other", "theirs.md", b"theirs");
+    let trash_id = env.json("code", &["rm", "old.md"])["deleted"][0]["trash_id"].as_str().unwrap().to_owned();
+    let a = env.json("code", &["path", "a.md"]);
+    let (id, path) = (a["id"].as_str().unwrap(), a["path"].as_str().unwrap());
+    let theirs = env.json("other", &["path", "theirs.md"]);
+    let (their_id, their_path) = (theirs["id"].as_str().unwrap(), theirs["path"].as_str().unwrap());
+    let source = env.dir("home/new.md");
+    fs::write(&source, "new").unwrap();
+    let source = source.to_str().unwrap();
+
+    let cases: [(&str, &str, Vec<Vec<&str>>); 5] = [
+        ("add", "新增", vec![vec!["add", source], vec!["add", "-", "--name", "x.md"]]),
+        (
+            "view",
+            "查看",
+            vec![
+                vec!["list"],
+                vec!["search", "one"],
+                vec!["read", "a.md"],
+                vec!["read", id, "--raw"],
+                vec!["read", "a.md", "--version", "1"],
+                vec!["path", "a.md"],
+                vec!["path", path],
+                vec!["versions", "a.md"],
+                vec!["trash"],
+            ],
+        ),
+        (
+            "edit",
+            "修改",
+            vec![
+                vec!["write", "a.md", "--from", source],
+                vec!["mv", "a.md", "--name", "b.md"],
+                vec!["mv", id, "--task", "周报"],
+                vec!["tag", "a.md", "--add", "x"],
+                vec!["revert", "a.md", "--to", "1"],
+            ],
+        ),
+        ("delete", "删除", vec![vec!["rm", "a.md"], vec!["rm", path], vec!["restore", &trash_id]]),
+        (
+            "cross_project",
+            "跨项目访问",
+            vec![
+                vec!["list", "--all"],
+                vec!["list", "--project", "乙方/接口"],
+                vec!["search", "theirs", "--all"],
+                vec!["search", "theirs", "--project", "乙方/接口"],
+                vec!["read", "theirs.md", "--project", "乙方/接口"],
+                vec!["read", their_id],
+                vec!["path", their_path],
+                vec!["path", "乙方/接口/日报/工作文档/theirs.md"],
+                vec!["versions", their_id],
+                vec!["trash", "--all"],
+                vec!["trash", "--project", "乙方/接口"],
+            ],
+        ),
+    ];
+    // 只比较文件、版本和回收站；.meta.json 也在内。
+    let before = env.snapshot("store", &[".tmp"]);
+    for (key, label, commands) in &cases {
+        env.permissions(&format!("{key} = false"));
+        for args in commands {
+            let (code, message) = env.fail("code", args);
+            assert_eq!(code, 3, "{args:?}: {message}");
+            assert!(message.contains(label), "{args:?}: {message}");
+            assert!(!message.contains("theirs"), "提示里不能带出其他项目的文件名：{message}");
+        }
+        assert!(env.snapshot("store", &[".tmp"]) == before, "{key} 关闭时有文件变了");
+    }
+    // 重新打开后全部可用；会改动的命令放在最后。
+    env.permissions("cross_project = true");
+    for args in cases.iter().filter(|c| c.0 == "view" || c.0 == "cross_project").flat_map(|c| &c.2) {
+        env.ok("code", args);
+    }
+    env.ok("code", &["add", source]);
+    env.ok("code", &["write", "a.md", "--from", source]);
+    env.ok("code", &["tag", "a.md", "--add", "x"]);
+    env.ok("code", &["revert", "a.md", "--to", "1"]);
+    env.ok("code", &["mv", "a.md", "--name", "b.md"]);
+    env.ok("code", &["rm", "b.md"]);
+    env.ok("code", &["restore", &trash_id]);
+}
+
+#[test]
+fn other_projects_stay_read_only_with_every_switch_on() {
+    let env = Env::new();
+    env.put("other", "theirs.md", b"theirs");
+    env.permissions("cross_project = true");
+    let source = env.dir("other/README.md");
+    let before = env.snapshot("store", &[".tmp"]);
+    for args in [
+        vec!["add", source.to_str().unwrap(), "--project", "乙方/接口"],
+        vec!["write", "theirs.md", "--project", "乙方/接口", "--from", source.to_str().unwrap()],
+        vec!["mv", "theirs.md", "--project", "乙方/接口", "--name", "x.md"],
+        vec!["tag", "theirs.md", "--project", "乙方/接口", "--add", "x"],
+        vec!["rm", "theirs.md", "--project", "乙方/接口"],
+    ] {
+        let (code, message) = env.fail("code", &args);
+        assert_eq!(code, 3, "{message}");
+        assert!(message.contains("不能写入其他项目"), "{message}");
+    }
+    assert!(env.snapshot("store", &[".tmp"]) == before);
+}
+
+#[test]
+fn hidden_files_are_not_named_in_messages() {
+    let env = Env::new();
+    env.put("code", "same.md", b"1");
+    let out = env.pipe("code", &["add", "-", "--name", "same.md", "--task", "机密任务"], b"2");
+    assert!(out.status.success());
+    env.permissions("view = false");
+    let (_, message) = env.fail("code", &["rm", "same.md"]);
+    assert!(!message.contains("机密任务"), "{message}");
+    assert!(!env.ok("code", &["status"]).contains("机密任务"));
+}
+
+// ---- 搜索与读取 ----
+
+#[test]
+fn chinese_search_in_utf8_and_gbk() {
+    let env = Env::new();
+    env.put("code", "说明.md", "取累计值的差，\n换秤当天取人工录入值\n".as_bytes());
+    env.put("code", "导出.csv", &encoding_rs::GBK.encode("日期,焦炉,换秤\n2026-12-17,一号焦炉,是\n").0);
+    env.put("code", "图.png", b"\x89PNG\r\n\x1a\n\0\0");
+    env.put("code", "无关.md", "换了一个，秤\n100% 完成 a_b\n".as_bytes());
+    let search = |args: &[&str]| names(&env.json("code", &[&["search"], args].concat()), "hits");
+    assert_eq!(search(&["换秤"]), ["导出.csv", "说明.md"]);
+    assert_eq!(search(&["秤"]), ["导出.csv", "无关.md", "说明.md"]);
+    assert_eq!(search(&["一号焦炉"]), ["导出.csv"]);
+    assert_eq!(search(&["换秤", "人工录入"]), ["说明.md"]);
+    // 词可以分别出现在文件名和内容里。
+    assert_eq!(search(&["说明", "换秤"]), ["说明.md"]);
+    assert_eq!(search(&["PNG"]), ["图.png"]);
+    // 通配符和引号按字面匹配。
+    assert_eq!(search(&["0%"]), ["无关.md"]);
+    assert_eq!(search(&["_b"]), ["无关.md"]);
+    assert!(search(&["%焦"]).is_empty());
+    assert!(search(&["\"换秤\" OR"]).is_empty());
+    let hits = env.json("code", &["search", "换秤", "--use", "工作文档"]);
+    assert_eq!(hits["hits"][0]["lines"][0], serde_json::json!({ "line": 2, "text": "换秤当天取人工录入值" }));
+
+    assert!(env.ok("code", &["read", "导出.csv"]).contains("一号焦炉"));
+    assert_eq!(env.json("code", &["read", "导出.csv"])["encoding"], "GBK");
+    assert_eq!(env.fail("code", &["read", "图.png"]).0, 1);
+
+    // 改过之后，旧内容搜不到、新内容搜得到。
+    env.pipe("code", &["write", "说明.md"], "改成别的".as_bytes());
+    assert_eq!(search(&["换秤"]), ["导出.csv"]);
+    assert_eq!(search(&["别的"]), ["说明.md"]);
+}
+
+#[test]
+fn large_text_is_indexed_up_to_the_limit_and_says_so() {
+    let env = Env::new();
+    let mut text = "开头标记\n".to_owned();
+    text.push_str(&"0123456789abcdef 填充\n".repeat(230_000));
+    text.push_str("结尾标记\n");
+    env.put("code", "大.log", text.as_bytes());
+    assert_eq!(names(&env.json("code", &["search", "开头标记"]), "hits"), ["大.log"]);
+    let end = env.json("code", &["search", "结尾标记"]);
+    assert!(names(&end, "hits").is_empty());
+    assert_eq!(end["partially_indexed"].as_array().unwrap().len(), 1);
+    assert_eq!(env.fail("code", &["read", "大.log"]).0, 1);
+    assert_eq!(env.ok("code", &["read", "大.log", "--raw"]), text);
+}
+
+#[test]
+fn list_filters() {
+    let env = Env::new();
+    env.put("code", "a.md", b"1");
+    env.put("code", "b.sql", b"2");
+    env.ok("code", &["tag", "b.sql", "--add", "待执行"]);
+    let list = |args: &[&str]| names(&env.json("code", &[&["list"], args].concat()), "files");
+    assert_eq!(list(&[]), ["a.md", "b.sql"]);
+    assert_eq!(list(&["--use", "交付物"]), ["b.sql"]);
+    assert_eq!(list(&["--tag", "待执行"]), ["b.sql"]);
+    assert_eq!(list(&["--name", "A."]), ["a.md"]);
+    assert!(list(&["--task", "别的"]).is_empty());
+    assert_eq!(list(&["--since", "2020-01-01"]).len(), 2);
+    assert!(list(&["--until", "2020-01-01"]).is_empty());
+    assert_eq!(env.fail("code", &["list", "--since", "昨天"]).0, 1);
+    assert_eq!(env.fail("code", &["list", "--use", "别的"]).0, 2);
+}
+
+// ---- 新增与登记 ----
+
+#[test]
+fn moving_a_source_never_touches_a_repo() {
+    let env = Env::new();
+    let (inside, outside) = (env.dir("code/草稿.md"), env.dir("home/下载.md"));
+    fs::write(&inside, "一").unwrap();
+    fs::write(&outside, "二").unwrap();
+    env.fail("code", &["add", "草稿.md", "--move"]);
+    assert!(inside.exists());
+    env.ok("code", &["add", outside.to_str().unwrap(), "--move"]);
+    assert!(!outside.exists());
+    assert_eq!(env.ok("code", &["read", "下载.md"]), "二");
+    // 存放路径里的文件不能再“存入”，否则能绕开查看和删除权限。
+    let stored = env.ok("code", &["path", "下载.md"]);
+    env.fail("code", &["add", stored.trim(), "--move", "--name", "x.md"]);
+    assert!(Path::new(stored.trim()).exists());
+}
+
+#[test]
+fn partial_batches_report_what_was_done() {
+    let env = Env::new();
+    fs::write(env.dir("home/a.md"), "a").unwrap();
+    let out = env.run("home", &["status"]);
+    assert!(out.status.success());
+    let a = env.dir("home/a.md");
+    let out = env.run("code", &["add", a.to_str().unwrap(), "没有.md", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "io");
+    assert_eq!(names(&error["completed"], "added"), ["a.md"]);
+}
+
+#[test]
+fn project_registration() {
+    let env = Env::new();
+    // 没登记的目录。
+    let (code, message) = env.fail("home", &["list"]);
+    assert_eq!(code, 6);
+    assert!(message.contains("satchel project register"), "{message}");
+    // 从 worktree 重复登记是同一个仓库；登记给别的项目则拒绝。
+    let args = ["project", "register", "--client", "甲方", "--name", "报表"];
+    assert_eq!(env.json("wt/报表-修复", &args)["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(env.fail("wt/报表-修复", &["project", "register", "--name", "抢占"]).0, 4);
+    // 一个项目多个仓库；普通目录也可以，子目录也能认出。
+    fs::create_dir_all(env.dir("plain/sub")).unwrap();
+    env.ok("home", &[&args[..], &["--repo", env.dir("plain").to_str().unwrap()]].concat());
+    env.ok("plain/sub", &["list"]);
+    assert_eq!(env.json("plain/sub", &["status"])["project"]["repos"].as_array().unwrap().len(), 2);
+    // 没有代码目录的“公共”。
+    env.ok("home", &["project", "register", "--client", "甲方", "--name", "公共", "--no-repo"]);
+    assert_eq!(env.json("home", &["project", "list"])["projects"].as_array().unwrap().len(), 3);
+    // 登记不受开关控制。
+    env.permissions("add = false\nview = false\nedit = false\ndelete = false");
+    env.ok("home", &["project", "list"]);
+    env.ok("home", &["project", "register", "--name", "新项目", "--no-repo"]);
+}
+
+// ---- 配置 ----
+
+#[test]
+fn configuration_problems_are_explained() {
+    let env = Env::new();
+    let config = env.dir("config/satchel/config.toml");
+    let store = env.dir("store");
+    for (text, expect) in [
+        (format!("root = {store:?}\n[permissions]\nveiw = false\n"), "veiw"),
+        ("root = \"satchel\"\n".to_owned(), "绝对路径"),
+        (format!("root = {:?}\n", env.dir("code/src")), "git 仓库"),
+        (format!("root = {:?}\n", env.dir("wt/报表-修复")), "git 仓库"),
+        (format!("root = {:?}\n", env.dir("home/没有")), "mkdir -p"),
+        (format!("root = {:?}\n", env.tmp.path()), "索引目录"),
+    ] {
+        fs::write(&config, text).unwrap();
+        let (code, message) = env.fail("code", &["list"]);
+        assert_eq!(code, 6, "{message}");
+        assert!(message.contains(expect), "{message}");
+    }
+    fs::remove_file(&config).unwrap();
+    let (code, message) = env.fail("code", &["list"]);
+    assert_eq!(code, 6);
+    assert!(message.contains(config.to_str().unwrap()) && message.contains("cross_project = false"), "{message}");
+    // 照提示做就能用：~ 指向 HOME。
+    fs::create_dir(env.dir("home/satchel")).unwrap();
+    fs::write(&config, "root = \"~/satchel\"\n").unwrap();
+    env.ok("code", &["project", "register"]);
+    assert!(env.dir("home/satchel/个人/code/.project.json").exists());
+}
+
+#[test]
+fn forbidden_commands_do_not_exist() {
+    let env = Env::new();
+    let help = env.ok("code", &["--help"]);
+    for word in ["purge", "empty", "config", "permission", "grant"] {
+        assert_eq!(env.fail("code", &[word]).0, 2);
+        assert!(!help.contains(&format!("\n  {word}")));
+    }
+    for flag in ["--config", "--root", "--human", "--force"] {
+        assert_eq!(env.fail("code", &["list", flag, "x"]).0, 2);
+    }
+}
+
+// ---- 并发与中断 ----
+
+#[test]
+fn concurrent_processes_lose_nothing() {
+    let env = Env::new();
+    env.put("code", "shared.md", b"start");
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let env = &env;
+            scope.spawn(move || {
+                env.put("code", &format!("f{i}.md"), format!("内容{i}").as_bytes());
+                let out = env.pipe("code", &["write", "shared.md"], format!("第{i}次").as_bytes());
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                env.ok("code", &["tag", "shared.md", "--add", &format!("t{i}")]);
+            });
+        }
+    });
+    assert_eq!(names(&env.json("code", &["list"]), "files").len(), 13);
+    let shared = env.json("code", &["versions", "shared.md"]);
+    assert_eq!(shared["tags"].as_array().unwrap().len(), 12);
+    // 起始内容和 12 次写入，一份都没丢。
+    let mut contents: Vec<String> =
+        (1..=12).map(|n| env.ok("code", &["read", "shared.md", "--version", &n.to_string()])).collect();
+    contents.push(env.ok("code", &["read", "shared.md"]));
+    contents.sort();
+    contents.dedup();
+    assert_eq!(contents.len(), 13);
+}
+
+#[test]
+fn only_one_of_many_same_name_adds_wins() {
+    let env = Env::new();
+    let wins: usize = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..10)
+            .map(|i| {
+                let env = &env;
+                scope.spawn(move || {
+                    let args = ["add", "-", "--name", "一个.md"];
+                    env.pipe("code", &args, format!("{i}").as_bytes()).status.success() as usize
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).sum()
+    });
+    assert_eq!(wins, 1);
+}
+
+#[test]
+fn revision_check_from_the_command_line() {
+    let env = Env::new();
+    env.put("code", "a.md", b"one");
+    let revision = env.json("code", &["read", "a.md"])["revision"].as_str().unwrap().to_owned();
+    let write = |content: &[u8]| env.pipe("code", &["write", "a.md", "--if-revision", &revision], content);
+    assert!(write(b"two").status.success());
+    assert_eq!(write(b"three").status.code(), Some(4));
+    assert_eq!(env.ok("code", &["read", "a.md"]), "two");
+}
+
+/// 随机时刻杀掉写入进程，之后数据必须完整可用。
+#[test]
+fn killed_writers_leave_a_consistent_store() {
+    let env = Env::new();
+    let body = |i: usize| format!("{i:04}\n").repeat(40_000);
+    env.put("code", "a.md", body(0).as_bytes());
+    for i in 1..40usize {
+        fs::write(env.dir("home/next"), body(i)).unwrap();
+        let next = env.dir("home/next");
+        let next = next.to_str().unwrap();
+        let (task, name) = (format!("t{}", i % 3), format!("n{i}.md"));
+        let args = match i % 4 {
+            0 => vec!["write", "a.md", "--from", next],
+            1 => vec!["add", next, "--name", &name],
+            2 => vec!["mv", "a.md", "--task", &task],
+            _ => vec!["tag", "a.md", "--add", &name],
+        };
+        let mut child = env.command("code", &args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_micros((i as u64 * 7919) % 25_000));
+        let _ = child.kill();
+        child.wait().unwrap();
+
+        // 每次杀完都能正常使用，每个文件都是某一次的完整内容。
+        let files = env.json("code", &["list"]);
+        let files = files["files"].as_array().unwrap();
+        assert_eq!(files.iter().filter(|f| f["name"] == "a.md").count(), 1);
+        for file in files {
+            let text = fs::read_to_string(file["path"].as_str().unwrap()).unwrap();
+            let first: usize = text[..4].parse().unwrap();
+            assert!(text == body(first), "{} 内容不完整", file["path"]);
+        }
+        assert!(names(&env.json("code", &["trash"]), "trash").is_empty());
+    }
+    for (path, bytes) in env.snapshot("store", &[".tmp"]) {
+        if path.extension().is_some_and(|e| e == "json") {
+            serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        }
+        assert!(!path.to_string_lossy().contains(".bad-"));
+    }
+}
