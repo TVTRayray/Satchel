@@ -1,0 +1,21 @@
+[package]
+name = "satchel-app"
+description = "Satchel 桌面界面：浏览、搜索和预览。业务逻辑都在 satchel-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+satchel-core.workspace = true
+async-channel.workspace = true
+csv.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+jiff.workspace = true
+memchr.workspace = true
+notify.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

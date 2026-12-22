@@ -345,7 +345,8 @@ impl Satchel {
         Satchel::with_config(caller, Config::load()?, &config::index_dir()?, cwd)
     }
 
-    pub(crate) fn with_config(caller: Caller, config: Config, index_dir: &Path, cwd: Option<&Path>) -> Result<Satchel> {
+    /// 用现成的配置打开，索引放在 `index_dir`。
+    pub fn with_config(caller: Caller, config: Config, index_dir: &Path, cwd: Option<&Path>) -> Result<Satchel> {
         let index_dir = config::resolve(index_dir);
         if config.root.canonicalize().is_ok_and(|root| index_dir.starts_with(root)) {
             return Err(Error::BadRoot(format!(
@@ -362,6 +363,15 @@ impl Satchel {
             None => None,
         };
         Ok(Satchel { caller, config, layout, index_file, current, registry, urgent: Mutex::default() })
+    }
+
+    /// 存放路径，已解析符号链接。
+    pub fn root(&self) -> &Path {
+        &self.layout.root
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     // ---- 权限 ----
