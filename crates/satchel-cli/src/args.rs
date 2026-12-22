@@ -20,7 +20,11 @@ const OVERVIEW: &str = "\
 
 退出码：0 成功；1 其他错误；2 参数错误；3 权限不允许；4 内容已变或同名文件已存在；
         5 找不到或指代不明；6 还没有配置、存放路径不可用或项目没有登记。
-加 --json 时，结果以 JSON 写到标准输出，错误以 {\"error\":{\"code\",\"message\"}} 写到标准错误。";
+需要当场知道的事（文件被外部删除、记录损坏等）以“提示：”开头写到标准错误，每件事只出现一次。
+加 --json 时，结果写到标准输出；错误和提示合成一个 JSON 对象写到标准错误：
+  {\"error\":{\"code\",\"message\"},\"warnings\":[{\"path\",\"message\"}]}，没有的部分不出现。
+文字输出里，文件名中的换行等控制字符显示成 \\n 这样的转义；要准确的文件名请用 --json 或编号。
+以 - 开头的名称：选项写成 --name=-x.md；文件名放在 -- 之后，例如 satchel read -- -x.md。";
 
 /// 统一存取开发过程中的工作资料：文档、SQL、截图、日志等，不放进代码仓库
 #[derive(Parser)]
@@ -29,7 +33,7 @@ pub struct Cli {
     /// 以 JSON 输出
     #[arg(long, global = true)]
     pub json: bool,
-    /// 操作者名称，存入时记为文件来源，例如 Claude、Pi
+    /// 操作者名称，存入时记为文件来源，例如 Claude、Pi；不能用“我”和“外部”
     #[arg(long = "by", global = true, value_name = "名称", default_value = "agent")]
     pub by: String,
     #[command(subcommand)]
@@ -60,7 +64,7 @@ pub enum Command {
     /// 文本自动识别 UTF-8 和 GBK，统一输出 UTF-8。二进制文件和超过 5 MB 的文本要加 --raw，
     /// 或用 satchel path 取路径后自行打开。
     Read(ReadArgs),
-    /// 输出文件的绝对路径（“查看”权限）
+    /// 输出文件的绝对路径，原样不转义（“查看”权限）
     Path(TargetArgs),
     /// 替换文件内容，原内容留作旧版本（“修改”权限）
     ///
@@ -82,7 +86,9 @@ pub enum Command {
     Trash(TrashArgs),
     /// 从回收站恢复到原位置（“删除”权限）
     Restore(RestoreArgs),
-    /// 丢掉索引并重建；不影响文件、标签、旧版本和回收站
+    /// 丢掉索引并重建；不影响文件、标签、旧版本和回收站（“查看”权限）
+    ///
+    /// 索引缺失或损坏时，任何命令都会自动重建，不需要这条命令。
     Reindex,
 }
 

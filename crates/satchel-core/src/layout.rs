@@ -4,6 +4,8 @@
 //! <root>/
 //!   .satchel.json              标记这是 Satchel 的存放目录
 //!   .lock  .tmp/               进程锁；写到一半的文件
+//!   .swap/                     正在替换的文件，中断后据此收尾
+//!   .alerts.json               还没告诉有权看到的人的事件
 //!   .versions/objects/ab/<哈希>  每份内容存一次：既是当前内容的基线，也是旧版本
 //!   .versions/files/<编号>.json 每个文件的版本记录
 //!   .trash/<编号>/entry.json, file/<文件名>
@@ -83,6 +85,38 @@ pub(crate) struct TrashRecord {
     pub deleted_by: String,
     /// 不是经 Satchel 删除，而是扫描时发现文件没了，用基线补存的。
     pub external: bool,
+    /// 正在换名恢复到这里；中断后据此认回编号和标签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring_to: Option<String>,
+}
+
+/// 扫描时发现的、只会出现一次的事件。先落盘，等有权看到的人运行命令时再给出。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Alert {
+    /// 相对存放路径的位置，权限过滤靠它；空的表示与具体项目无关。
+    pub path: String,
+    pub message: String,
+}
+
+impl Alert {
+    pub fn new(path: impl Into<String>, message: impl Into<String>) -> Alert {
+        Alert { path: path.into(), message: message.into() }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AlertFile {
+    format: u32,
+    alerts: Vec<Alert>,
+}
+
+/// 读不出来的回收站条目。
+#[derive(Debug, Clone)]
+pub(crate) struct BrokenTrash {
+    pub id: String,
+    pub dir: PathBuf,
+    /// 记录坏了一部分、仍看得出属于哪个项目时才有。
+    pub project: Option<ProjectName>,
 }
 
 pub(crate) struct TrashItem {
@@ -136,11 +170,25 @@ impl Layout {
 
     fn init(&self) -> Result<()> {
         let marker = self.root.join(".satchel.json");
-        let known = fsx::read_json::<Marker>(&marker)?.is_some();
+        let known = match fsx::read_json::<Marker>(&marker) {
+            Err(Error::Corrupt(message)) => {
+                return Err(Error::BadRoot(format!(
+                    "{message}。资料没有受影响；请用户把这个文件的内容改成 {{\"format\": {FORMAT}}}"
+                )));
+            }
+            other => other?.is_some(),
+        };
         if !known {
             // 误把主目录之类填成存放路径时，不能把里面的文件都当成资料收进来。
             let entries = fs::read_dir(&self.root).at("读取目录", &self.root)?;
             if entries.flatten().any(|e| !e.file_name().as_encoded_bytes().starts_with(b".")) {
+                if self.root.join(".versions/objects").is_dir() {
+                    return Err(Error::BadRoot(format!(
+                        "存放目录 {} 里的 .satchel.json 不见了，其余资料没有受影响。\
+                         请用户新建这个文件，内容写 {{\"format\": {FORMAT}}}",
+                        self.root.display()
+                    )));
+                }
                 return Err(Error::BadRoot(format!(
                     "{} 里已有其他文件，又没有 .satchel.json，不像是 Satchel 的存放目录。\
                      请用户换一个空目录；如果是从别处复制来的，请连同点开头的隐藏文件一起复制",
@@ -148,7 +196,7 @@ impl Layout {
                 )));
             }
         }
-        for dir in [".tmp", ".trash", ".versions", ".versions/objects", ".versions/files"] {
+        for dir in [".tmp", ".swap", ".trash", ".versions", ".versions/objects", ".versions/files"] {
             self.ensure_dir(&self.root.join(dir))?;
         }
         if !known {
@@ -159,6 +207,56 @@ impl Layout {
 
     pub fn tmp(&self) -> PathBuf {
         self.root.join(".tmp")
+    }
+
+    pub fn swap(&self) -> PathBuf {
+        self.root.join(".swap")
+    }
+
+    // ---- 一次性事件 ----
+
+    fn alerts_path(&self) -> PathBuf {
+        self.root.join(".alerts.json")
+    }
+
+    pub fn has_alerts(&self) -> bool {
+        self.alerts_path().exists()
+    }
+
+    /// 要在造成事件的改动落盘之前调用，这样中途被杀也不会漏掉；重复的只记一次。
+    pub fn add_alerts(&self, new: &[Alert]) -> Result<()> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.update_alerts(|alerts| {
+            for alert in new {
+                if !alerts.contains(alert) {
+                    alerts.push(alert.clone());
+                }
+            }
+        })
+    }
+
+    /// 调用方要持有锁。
+    pub fn update_alerts(&self, change: impl FnOnce(&mut Vec<Alert>)) -> Result<()> {
+        let path = self.alerts_path();
+        let mut alerts = match fsx::read_json::<AlertFile>(&path) {
+            // 提示文件本身坏了：留给人看，不能因此挡住所有命令。
+            Err(Error::Corrupt(message)) => {
+                let aside = fsx::aside_name(&path);
+                fs::rename(&path, &aside).at("改名", &path)?;
+                vec![Alert::new("", format!("{message}。已另存为 {}，里面可能有没看到的提示", aside.display()))]
+            }
+            other => other?.unwrap_or_default().alerts,
+        };
+        change(&mut alerts);
+        if alerts.is_empty() {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).at("清除", &path),
+                _ => Ok(()),
+            };
+        }
+        fsx::write_json(&self.tmp(), &path, &AlertFile { format: FORMAT, alerts })
     }
 
     /// 独占整个存放路径。进程退出或被杀时由系统释放。
@@ -273,14 +371,22 @@ impl Layout {
     }
 
     /// 把 `old` 描述的内容记为旧版本，返回版本号。没有留下内容的（日志、大文件）返回 `None`。
-    pub fn add_version(&self, name: &str, old: &Entry, replaced_at: Timestamp) -> Result<Option<u32>> {
-        if !keeps_versions(name, old.size) || !self.has_object(&old.hash, old.size) {
+    pub fn add_version(&self, file: &StorePath, old: &Entry, replaced_at: Timestamp) -> Result<Option<u32>> {
+        if !keeps_versions(file.name(), old.size) || !self.has_object(&old.hash, old.size) {
             return Ok(None);
         }
         let path = self.history_path(&old.id);
         let mut versions = match self.history(&old.id) {
-            Err(Error::Corrupt(_)) => {
-                fsx::set_aside(&path)?;
+            Err(Error::Corrupt(message)) => {
+                let aside = fsx::aside_name(&path);
+                self.add_alerts(&[Alert::new(
+                    file.to_string(),
+                    format!(
+                        "版本记录损坏：{message}。已另存为 {}，之前的旧版本列不出来了，内容仍在 .versions/objects",
+                        aside.display()
+                    ),
+                )])?;
+                fs::rename(&path, &aside).at("改名", &path)?;
                 Vec::new()
             }
             other => other?,
@@ -307,8 +413,8 @@ impl Layout {
 
     // ---- 回收站 ----
 
-    /// 返回全部条目，以及读不出来的条目路径。
-    pub fn trash(&self) -> Result<(Vec<TrashItem>, Vec<PathBuf>)> {
+    /// 返回全部条目，以及读不出来的条目。
+    pub fn trash(&self) -> Result<(Vec<TrashItem>, Vec<BrokenTrash>)> {
         let dir = self.root.join(".trash");
         let (mut items, mut broken) = (Vec::new(), Vec::new());
         for found in fs::read_dir(&dir).at("读取回收站", &dir)? {
@@ -321,12 +427,12 @@ impl Layout {
                 // 新建条目时中断，内容还没移进来。
                 Ok(None) if !entry_dir.join("file").exists() => continue,
                 _ => {
-                    broken.push(entry_dir);
+                    broken.push(BrokenTrash { id: id.to_owned(), project: guess_project(&entry_dir), dir: entry_dir });
                     continue;
                 }
             };
             let Some(path) = StorePath::parse(&record.path) else {
-                broken.push(entry_dir);
+                broken.push(BrokenTrash { id: id.to_owned(), project: None, dir: entry_dir });
                 continue;
             };
             let content = entry_dir.join("file").join(path.name());
@@ -335,6 +441,12 @@ impl Layout {
         }
         items.sort_by(|a, b| b.record.deleted_at.cmp(&a.record.deleted_at).then_with(|| a.id.cmp(&b.id)));
         Ok((items, broken))
+    }
+
+    /// 换名恢复之前先记下去向。
+    pub fn mark_restoring(&self, item: &TrashItem, to: &StorePath) -> Result<()> {
+        let record = TrashRecord { restoring_to: Some(to.to_string()), ..item.record.clone() };
+        fsx::write_json(&self.tmp(), &self.root.join(".trash").join(&item.id).join("entry.json"), &record)
     }
 
     /// 先写记录再移入文件，中断在任何一步都能看出文件在哪。
@@ -370,6 +482,14 @@ impl Layout {
     pub fn remove_trash_dir(&self, id: &str) {
         let _ = fs::remove_dir_all(self.root.join(".trash").join(id));
     }
+}
+
+/// 记录不合格但 JSON 还能读时，尽量认出原来属于哪个项目。
+fn guess_project(entry_dir: &Path) -> Option<ProjectName> {
+    let mut text = Vec::new();
+    io::Read::read_to_end(&mut fsx::open_plain(&entry_dir.join("entry.json")).ok()?, &mut text).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    Some(StorePath::parse(value.get("path")?.as_str()?)?.project)
 }
 
 fn check_real_dir(dir: &Path) -> Result<()> {

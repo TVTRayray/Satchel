@@ -3,7 +3,7 @@
 //! 里面没有任何独有的信息，文件损坏、版本不符或被删掉时直接重建。
 
 use crate::{
-    error::{IoContext, Result},
+    error::{Error, IoContext, Result},
     fsx::{self, Stat},
     layout::Entry,
     scan::Node,
@@ -46,7 +46,12 @@ impl Index {
             let mut name = file.as_os_str().to_os_string();
             name.push(suffix);
             match fs::remove_file(&name) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).at("删除旧索引", Path::new(&name)),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(Error::Corrupt(format!(
+                        "删不掉旧索引 {}：{e}。索引只是缓存，资料不受影响；请用户检查或移走这个位置，之后会自动重建",
+                        Path::new(&name).display()
+                    )));
+                }
                 _ => {}
             }
         }
@@ -57,7 +62,13 @@ impl Index {
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir).at("新建索引目录", dir)?;
         }
-        let db = Connection::open(file)?;
+        // 位置被目录占用、没有权限之类，重建也解决不了，不能让人去运行 reindex。
+        let db = Connection::open(file).map_err(|e| {
+            Error::Corrupt(format!(
+                "打不开索引文件 {}：{e}。索引只是缓存，资料不受影响；请用户检查或移走这个位置，之后会自动重建",
+                file.display()
+            ))
+        })?;
         db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         db.execute_batch("PRAGMA synchronous = NORMAL")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;

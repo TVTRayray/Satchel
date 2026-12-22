@@ -109,6 +109,16 @@ impl FromStr for ProjectName {
     }
 }
 
+/// 把控制字符、换行和会改变显示顺序的字符写成转义形式，用于一行一条的文字输出。
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || hidden { out.extend(c.escape_default()) } else { out.push(c) }
+    }
+    out
+}
+
 /// 新建时的名称检查。点开头的名称留给 `.versions`、`.trash`、`.meta.json` 等内部用途。
 pub fn check_name(what: &str, name: &str) -> Result<()> {
     let problem = if name.trim().is_empty() {
@@ -197,6 +207,11 @@ mod tests {
         for name in ["log", "a.log.md", "a.logs", "log.txt", "a.log."] {
             assert!(!is_log(name), "{name}");
         }
+    }
+
+    #[test]
+    fn printable_text_stays_on_one_line() {
+        assert_eq!(printable("a\nb\t\u{1b}[31m\u{202e}中文 -.md"), "a\\nb\\t\\u{1b}[31m\\u{202e}中文 -.md");
     }
 
     #[test]

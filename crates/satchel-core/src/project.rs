@@ -69,8 +69,14 @@ struct ProjectFile {
 
 pub(crate) struct Registry {
     pub projects: Vec<Project>,
-    /// 读不出来的登记文件。
-    pub broken: Vec<String>,
+    pub broken: Vec<BrokenProject>,
+}
+
+/// 登记文件还在但读不出来的项目。
+#[derive(Debug, Clone)]
+pub struct BrokenProject {
+    pub name: ProjectName,
+    pub message: String,
 }
 
 impl Registry {
@@ -86,7 +92,10 @@ impl Registry {
                         repos: file.repos,
                         registered_at: file.registered_at,
                     }),
-                    Err(e) => registry.broken.push(e.to_string()),
+                    Err(e) => registry.broken.push(BrokenProject {
+                        name: ProjectName { client: client.clone(), name },
+                        message: format!("{e}。项目里的资料没有受影响；请用户修好这个文件，或把它移走后重新登记"),
+                    }),
                 }
             }
         }
@@ -140,10 +149,11 @@ impl Registry {
                 None => project.repos.push(repo),
             }
         }
-        let dir = layout.project_dir(name)?;
-        let path = dir.join(FILE);
         // 已有但读不出来的登记不能覆盖。
-        fsx::read_json::<ProjectFile>(&path)?;
+        if let Some(broken) = self.broken.iter().find(|b| &b.name == name) {
+            return Err(Error::Corrupt(broken.message.clone()));
+        }
+        let path = layout.project_dir(name)?.join(FILE);
         let file = ProjectFile { format: FORMAT, registered_at: project.registered_at, repos: project.repos.clone() };
         fsx::write_json(&layout.tmp(), &path, &file)?;
         Ok(project)

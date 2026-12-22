@@ -14,40 +14,90 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{self, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
 /// 超过这个大小的文本要加 `--raw` 才输出。
 const READ_LIMIT: u64 = 5 * 1024 * 1024;
+/// 文字输出时最多显示多少条提示，免得整个目录被删时刷屏。
+const MAX_ALERTS: usize = 20;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
-    match run(cli) {
-        Ok(output) => match output.print(json) {
-            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
-                eprintln!("输出失败：{e}");
-                ExitCode::FAILURE
-            }
-            _ => ExitCode::SUCCESS,
-        },
-        Err(Failure { error, completed }) => {
-            if json {
-                let mut value = json!({ "error": { "code": error.code(), "message": error.to_string() } });
-                if let Some((_, done)) = completed {
-                    value["completed"] = done;
-                }
-                eprintln!("{value}");
-            } else {
-                if let Some((text, _)) = completed {
-                    eprintln!("下面这些已经完成，之后停止：\n{text}");
-                }
-                eprintln!("错误：{error}");
-            }
-            ExitCode::from(exit_code(&error))
+    let (result, alerts) = match open(&cli.by) {
+        Ok(satchel) => {
+            let result = run(&satchel, cli.command);
+            // 成功或失败都要取：扫描可能已经发现了事情。
+            let alerts = satchel.take_alerts().unwrap_or_else(|e| {
+                vec![Warning { path: String::new(), message: format!("有提示没能取出：{e}"), urgent: true }]
+            });
+            (result, alerts)
         }
+        Err(e) => (Err(e.into()), Vec::new()),
+    };
+    let code = match result {
+        Ok(output) => {
+            let printed = output.print(json);
+            if !alerts.is_empty() {
+                report_problems(json, None, &alerts);
+            }
+            match printed {
+                Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                    eprintln!("输出失败：{e}");
+                    1
+                }
+                _ => 0,
+            }
+        }
+        Err(failure) => {
+            report_problems(json, Some(&failure), &alerts);
+            exit_code(&failure.error)
+        }
+    };
+    ExitCode::from(code)
+}
+
+/// 错误和提示都写到标准错误。JSON 模式下合成一个对象，方便解析。
+fn report_problems(json: bool, failure: Option<&Failure>, alerts: &[Warning]) {
+    if json {
+        let mut value = json!({});
+        if let Some(Failure { error, completed }) = failure {
+            value["error"] = json!({ "code": error.code(), "message": error.to_string() });
+            if let Some((_, done)) = completed {
+                value["completed"] = done.clone();
+            }
+        }
+        if !alerts.is_empty() {
+            value["warnings"] = warnings_json(alerts);
+        }
+        eprintln!("{value}");
+        return;
     }
+    for alert in alerts.iter().take(MAX_ALERTS) {
+        eprintln!("{}", warning_text(alert));
+    }
+    if alerts.len() > MAX_ALERTS {
+        eprintln!("提示：还有 {} 条同类提示没有显示；加 --json 可看到全部", alerts.len() - MAX_ALERTS);
+    }
+    if let Some(Failure { error, completed }) = failure {
+        if let Some((text, _)) = completed {
+            eprintln!("下面这些已经完成，之后停止：\n{text}");
+        }
+        // 错误信息本身可以有多行，每行里的控制字符仍要转义。
+        let message: Vec<String> = error.to_string().lines().map(printable).collect();
+        eprintln!("错误：{}", message.join("\n"));
+    }
+}
+
+fn open(by: &str) -> Result<Satchel> {
+    let caller = Caller::agent(by)?;
+    Satchel::open(caller, Some(&current_dir()?))
+}
+
+fn current_dir() -> Result<PathBuf> {
+    env::current_dir().map_err(|source| Error::Io { context: "取不到当前目录".into(), source })
 }
 
 struct Failure {
@@ -75,6 +125,12 @@ fn exit_code(e: &Error) -> u8 {
 enum Output {
     /// 同一结果的两种写法；文字末尾不带换行。
     Report(String, Value),
+    /// 一行一条的列表。附注写到标准错误，不混进记录；JSON 里已经包含同样的信息。
+    Listing {
+        records: String,
+        notes: String,
+        value: Value,
+    },
     /// 文件内容，原样输出，不补换行。
     Content(String, Value),
     Raw(Box<dyn io::Read>),
@@ -84,8 +140,17 @@ impl Output {
     fn print(self, json: bool) -> io::Result<()> {
         let mut out = io::stdout().lock();
         match self {
-            Output::Report(_, value) | Output::Content(_, value) if json => writeln!(out, "{value:#}")?,
+            Output::Report(_, value) | Output::Listing { value, .. } | Output::Content(_, value) if json => {
+                writeln!(out, "{value:#}")?
+            }
             Output::Report(text, _) => writeln!(out, "{text}")?,
+            Output::Listing { records, notes, .. } => {
+                writeln!(out, "{records}")?;
+                out.flush()?;
+                if !notes.is_empty() {
+                    eprintln!("{}", notes.trim_start());
+                }
+            }
             Output::Content(text, _) => out.write_all(text.as_bytes())?,
             Output::Raw(mut from) => {
                 io::copy(&mut from, &mut out)?;
@@ -95,32 +160,36 @@ impl Output {
     }
 }
 
-fn run(cli: Cli) -> Result<Output, Failure> {
-    let cwd = env::current_dir().map_err(|source| Error::Io { context: "取不到当前目录".into(), source })?;
-    let satchel = Satchel::open(Caller::agent(&cli.by)?, Some(&cwd))?;
-    match cli.command {
-        Command::Status => Ok(status(&satchel)?),
+fn run(satchel: &Satchel, command: Command) -> Result<Output, Failure> {
+    match command {
+        Command::Status => Ok(status(satchel)?),
         Command::Project(ProjectCommand::List) => {
-            let projects = satchel.projects()?;
-            let text = lines(projects.iter().map(project_text), "还没有登记任何项目");
-            Ok(Output::Report(text, json!({ "projects": projects.iter().map(project_json).collect::<Vec<_>>() })))
+            let Projects { projects, broken } = satchel.projects()?;
+            let empty = if broken.is_empty() { "还没有登记任何项目" } else { "没有读得出来的登记" };
+            let text = lines(projects.iter().map(project_text), empty);
+            let projects: Vec<Value> = projects.iter().map(project_json).collect();
+            Ok(Output::Listing {
+                records: text,
+                notes: broken_projects_text(&broken),
+                value: json!({ "projects": projects, "broken": broken_projects_json(&broken) }),
+            })
         }
         Command::Project(ProjectCommand::Register(a)) => {
             let repos = match (a.repo.is_empty(), a.no_repo) {
-                (true, false) => vec![cwd],
+                (true, false) => vec![current_dir()?],
                 _ => a.repo,
             };
             let project = satchel.register(&Registration { client: Some(a.client), name: a.name, repos })?;
             Ok(Output::Report(format!("已登记 {}", project_text(&project)), project_json(&project)))
         }
-        Command::Add(a) => add(&satchel, a),
+        Command::Add(a) => add(satchel, a),
         Command::List(a) => {
             let files = satchel.list(&filter(a)?)?;
             let text = lines(files.iter().map(file_line), "没有符合条件的文件");
             Ok(Output::Report(text, json!({ "files": files })))
         }
-        Command::Search(a) => Ok(search(&satchel, a)?),
-        Command::Read(a) => Ok(read(&satchel, a)?),
+        Command::Search(a) => Ok(search(satchel, a)?),
+        Command::Read(a) => Ok(read(satchel, a)?),
         Command::Path(a) => {
             let file = satchel.locate(&target(a))?;
             Ok(Output::Report(file.path.display().to_string(), json!(file)))
@@ -139,10 +208,10 @@ fn run(cli: Cli) -> Result<Output, Failure> {
             let targets = a.files.into_iter().map(|file| Target { file, project: a.project.clone(), expected: None });
             each(targets.collect(), |t| satchel.delete(t), deleted)
         }
-        Command::Versions(a) => Ok(versions(&satchel, a)?),
+        Command::Versions(a) => Ok(versions(satchel, a)?),
         Command::Revert(a) => Ok(changed("已恢复", satchel.revert(&edit_target(a.edit), a.to)?)),
         Command::Trash(a) => {
-            let entries = satchel.trash(&scope(a.project, a.all))?;
+            let TrashList { entries, unreadable } = satchel.trash(&scope(a.project, a.all))?;
             let text = lines(
                 entries.iter().map(|e| {
                     format!(
@@ -150,15 +219,23 @@ fn run(cli: Cli) -> Result<Output, Failure> {
                         e.trash_id,
                         time(e.deleted_at),
                         size(e.size),
-                        e.client,
-                        e.project,
-                        e.original,
-                        e.deleted_by
+                        printable(&e.client),
+                        printable(&e.project),
+                        printable(&e.original),
+                        printable(&e.deleted_by)
                     )
                 }),
-                "回收站里没有文件",
+                if unreadable.is_empty() {
+                    "回收站里没有文件"
+                } else {
+                    "回收站里没有读得出来的条目"
+                },
             );
-            Ok(Output::Report(text, json!({ "trash": entries })))
+            Ok(Output::Listing {
+                records: text,
+                notes: unreadable_trash_text(&unreadable),
+                value: json!({ "trash": entries, "unreadable": unreadable }),
+            })
         }
         Command::Restore(a) => {
             let file = satchel.restore(&a.trash_id, a.name.as_deref())?;
@@ -166,15 +243,13 @@ fn run(cli: Cli) -> Result<Output, Failure> {
         }
         Command::Reindex => {
             let done = satchel.reindex()?;
-            let mut text = format!("索引已重建，共 {} 个文件", done.files);
+            let mut text = format!("索引已重建，可查看的范围内有 {} 个文件", done.files);
+            text.push_str(&unreadable_trash_text(&done.unreadable_trash));
             text.push_str(&warnings_text(&done.warnings));
-            if done.hidden_warnings > 0 {
-                text.push_str(&format!("\n另有 {} 条提示属于没有查看权限的位置，没有列出", done.hidden_warnings));
-            }
             let value = json!({
                 "files": done.files,
                 "warnings": warnings_json(&done.warnings),
-                "hidden_warnings": done.hidden_warnings,
+                "unreadable_trash": done.unreadable_trash,
             });
             Ok(Output::Report(text, value))
         }
@@ -188,7 +263,11 @@ fn status(satchel: &Satchel) -> Result<Output> {
     let mut text = format!(
         "当前项目：{}\n存放路径：{}\n配置文件：{}（只能由用户修改）\n\
          权限：新增 {}，查看 {}，修改 {}，删除 {}，跨项目访问 {}",
-        s.current.as_ref().map_or("没有登记（见 satchel project register --help）".into(), project_text),
+        match &s.current {
+            Some(project) => project_text(project),
+            None if s.broken_projects.is_empty() => "没有登记（见 satchel project register --help）".into(),
+            None => "认不出来（有登记文件损坏，见下）".into(),
+        },
         s.root.display(),
         s.config.display(),
         mark(p.add),
@@ -198,8 +277,10 @@ fn status(satchel: &Satchel) -> Result<Output> {
         mark(p.cross_project)
     );
     if !s.tasks.is_empty() {
-        text.push_str(&format!("\n任务：{}", s.tasks.join("、")));
+        text.push_str(&format!("\n任务：{}", printable(&s.tasks.join("、"))));
     }
+    text.push_str(&broken_projects_text(&s.broken_projects));
+    text.push_str(&unreadable_trash_text(&s.unreadable_trash));
     text.push_str(&warnings_text(&s.warnings));
     let value = json!({
         "project": s.current.as_ref().map(project_json),
@@ -207,6 +288,8 @@ fn status(satchel: &Satchel) -> Result<Output> {
         "config": s.config,
         "permissions": p,
         "tasks": s.tasks,
+        "broken_projects": broken_projects_json(&s.broken_projects),
+        "unreadable_trash": s.unreadable_trash,
         "warnings": warnings_json(&s.warnings),
     });
     Ok(Output::Report(text, value))
@@ -236,7 +319,8 @@ fn added(done: &[Added]) -> (String, Value) {
 }
 
 fn deleted(done: &[TrashEntry]) -> (String, Value) {
-    let text = done.iter().map(|e| format!("已移入回收站 {}（恢复：satchel restore {}）", e.original, e.trash_id));
+    let text =
+        done.iter().map(|e| format!("已移入回收站 {}（恢复：satchel restore {}）", printable(&e.original), e.trash_id));
     (lines(text, ""), json!({ "deleted": done }))
 }
 
@@ -259,18 +343,24 @@ fn each<T, R>(
 
 fn search(satchel: &Satchel, a: SearchArgs) -> Result<Output> {
     let found = satchel.search(&a.terms, &filter(a.filter)?, a.limit)?;
-    let mut text = lines(
+    let text = lines(
         found.hits.iter().map(|hit| {
-            let matched = hit.lines.iter().map(|(n, line)| format!("\n    {n}: {line}"));
+            let matched =
+                hit.lines.iter().map(|(n, line)| format!("\n    {n}: {}", printable(&line.replace('\t', " "))));
             file_line(&hit.file) + &matched.collect::<String>()
         }),
         "没有找到",
     );
+    let mut notes = String::new();
     if found.total > found.hits.len() {
-        text.push_str(&format!("\n共 {} 个文件，只显示前 {} 个；可用 --limit 调整", found.total, found.hits.len()));
+        notes.push_str(&format!("\n共 {} 个文件，只显示前 {} 个；可用 --limit 调整", found.total, found.hits.len()));
     }
     for path in &found.partially_indexed {
-        text.push_str(&format!("\n注意：{} 太大，只搜索了开头 {}", path.display(), size(TEXT_INDEX_LIMIT as u64)));
+        notes.push_str(&format!(
+            "\n注意：{} 太大，只搜索了开头 {}",
+            printable(&path.display().to_string()),
+            size(TEXT_INDEX_LIMIT as u64)
+        ));
     }
     let hits: Vec<Value> = found
         .hits
@@ -282,7 +372,7 @@ fn search(satchel: &Satchel, a: SearchArgs) -> Result<Output> {
         })
         .collect();
     let value = json!({ "total": found.total, "hits": hits, "partially_indexed": found.partially_indexed });
-    Ok(Output::Report(text, value))
+    Ok(Output::Listing { records: text, notes, value })
 }
 
 fn read(satchel: &Satchel, a: ReadArgs) -> Result<Output> {
@@ -299,7 +389,7 @@ fn read(satchel: &Satchel, a: ReadArgs) -> Result<Output> {
         )));
     }
     let Some((text, revision)) = opened.text(a.encoding.as_deref())? else {
-        return Err(Error::Invalid(format!("“{}”不是文本。{hint}", opened.file.name)));
+        return Err(Error::Invalid(format!("“{}”不是文本。{hint}", printable(&opened.file.name))));
     };
     if text.lossy {
         eprintln!("注意：按 {} 解码时有无法识别的字节，已替换显示", text.encoding);
@@ -321,12 +411,12 @@ fn read(satchel: &Satchel, a: ReadArgs) -> Result<Output> {
 
 fn versions(satchel: &Satchel, a: TargetArgs) -> Result<Output> {
     let v = satchel.versions(&target(a))?;
-    let current = format!("当前      {}  {:>9}  {}", time(v.file.changed_at), size(v.file.size), v.file.changed_by);
-    let old = v
-        .versions
-        .iter()
-        .rev()
-        .map(|r| format!("第 {} 版  {}  {:>9}  {}", r.n, time(r.written_at), size(r.size), r.written_by));
+    let current =
+        format!("当前      {}  {:>9}  {}", time(v.file.changed_at), size(v.file.size), printable(&v.file.changed_by));
+    let old =
+        v.versions.iter().rev().map(|r| {
+            format!("第 {} 版  {}  {:>9}  {}", r.n, time(r.written_at), size(r.size), printable(&r.written_by))
+        });
     let mut text = lines(std::iter::once(current).chain(old), "");
     if !v.file.keeps_versions {
         text.push_str("\n日志和超过 50 MB 的文件不留旧版本");
@@ -414,42 +504,62 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn location(f: &FileInfo) -> String {
+/// `客户/项目/任务/用途/文件名`，保证在一行内。
+fn position(f: &FileInfo) -> String {
     let usage = f.usage.map(|u| format!("{u}/")).unwrap_or_default();
-    format!("{}/{}/{}/{usage}{}  编号 {}", f.client, f.project, f.task, f.name, f.id)
+    printable(&format!("{}/{}/{}/{usage}{}", f.client, f.project, f.task, f.name))
+}
+
+fn location(f: &FileInfo) -> String {
+    format!("{}  编号 {}", position(f), f.id)
 }
 
 fn file_line(f: &FileInfo) -> String {
-    let usage = f.usage.map(|u| format!("{u}/")).unwrap_or_default();
-    let tags = if f.tags.is_empty() { String::new() } else { format!("  [{}]", f.tags.join("，")) };
-    format!(
-        "{}  {}  {:>9}  {}/{}/{}/{usage}{}{tags}  {}",
-        f.id,
-        time(f.changed_at),
-        size(f.size),
-        f.client,
-        f.project,
-        f.task,
-        f.name,
-        f.source
-    )
+    let tags = if f.tags.is_empty() { String::new() } else { format!("  [{}]", printable(&f.tags.join("，"))) };
+    format!("{}  {}  {:>9}  {}{tags}  {}", f.id, time(f.changed_at), size(f.size), position(f), printable(&f.source))
 }
 
 fn project_text(p: &Project) -> String {
     let repos: Vec<String> = p.repos.iter().map(|r| r.dir.display().to_string()).collect();
-    if repos.is_empty() {
+    let text = if repos.is_empty() {
         format!("{}（没有代码目录）", p.name)
     } else {
         format!("{}  {}", p.name, repos.join("  "))
-    }
+    };
+    printable(&text)
+}
+
+fn broken_projects_text(broken: &[BrokenProject]) -> String {
+    broken.iter().map(|b| format!("\n提示：{} 的登记读不出来：{}", b.name, printable(&b.message))).collect()
+}
+
+fn broken_projects_json(broken: &[BrokenProject]) -> Value {
+    broken.iter().map(|b| json!({ "client": b.name.client, "name": b.name.name, "message": b.message })).collect()
+}
+
+fn unreadable_trash_text(broken: &[UnreadableTrash]) -> String {
+    let line = |b: &UnreadableTrash| {
+        format!(
+            "\n提示：回收站条目 {} 的记录损坏，不能用命令恢复；内容没有丢，在 {} 里",
+            b.trash_id,
+            b.directory.display()
+        )
+    };
+    broken.iter().map(line).collect()
 }
 
 fn project_json(p: &Project) -> Value {
     json!({ "client": p.name.client, "name": p.name.name, "repos": p.repos, "registered_at": p.registered_at })
 }
 
+fn warning_text(w: &Warning) -> String {
+    let path = if w.path.is_empty() { String::new() } else { format!("{} ", w.path) };
+    printable(&format!("提示：{path}{}", w.message))
+}
+
+/// 紧急的已经写到标准错误，这里不重复。
 fn warnings_text(warnings: &[Warning]) -> String {
-    warnings.iter().map(|w| format!("\n提示：{} {}", w.path, w.message)).collect()
+    warnings.iter().filter(|w| !w.urgent).map(|w| format!("\n{}", warning_text(w))).collect()
 }
 
 fn warnings_json(warnings: &[Warning]) -> Value {

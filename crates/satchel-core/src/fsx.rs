@@ -127,13 +127,11 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     serde_json::from_value(value).map(Some).map_err(broken)
 }
 
-/// 把损坏的文件改名留在原处，供人查看。
-pub(crate) fn set_aside(path: &Path) -> Result<PathBuf> {
+/// 损坏的文件改名留在原处供人查看，这里给出新名字。
+pub(crate) fn aside_name(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".bad-{}", new_id()));
-    let aside = path.with_file_name(name);
-    fs::rename(path, &aside).at("改名", path)?;
-    Ok(aside)
+    path.with_file_name(name)
 }
 
 /// 目标已存在时返回 `AlreadyExists`，绝不覆盖。
@@ -148,6 +146,30 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         other => Ok(other?),
     }
 }
+
+/// 原子交换两个文件。文件系统或内核不支持时返回 `Ok(false)`，什么都没动。
+pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    use rustix::io::Errno;
+    #[cfg(test)]
+    if hook::exchange_disabled() {
+        return Ok(false);
+    }
+    match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn hash_file(path: &Path) -> io::Result<(String, u64)> {
+    hash_copy(&mut open_plain(path)?, &mut io::sink())
+}
+
+/// 测试用的插入点：在关键步骤之间模拟外部改动或进程被杀。正式编译时什么也不做。
+#[cfg(not(test))]
+pub(crate) fn checkpoint(_: &str) {}
+#[cfg(test)]
+pub(crate) use hook::checkpoint;
 
 /// 12 位随机编号，只含小写字母和数字。
 pub(crate) fn new_id() -> String {
@@ -184,5 +206,42 @@ pub(crate) fn clean_tmp(tmp: &Path) {
         if old {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod hook {
+    use std::cell::{Cell, RefCell};
+
+    type Hook = Box<dyn FnMut(&str)>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static NO_EXCHANGE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn checkpoint(step: &str) {
+        // 执行期间取出来，钩子里再触发时不会重入。
+        let hook = HOOK.with_borrow_mut(Option::take);
+        if let Some(mut hook) = hook {
+            hook(step);
+            HOOK.with_borrow_mut(|h| *h = Some(hook));
+        }
+    }
+
+    pub fn set(hook: impl FnMut(&str) + 'static) {
+        HOOK.with_borrow_mut(|h| *h = Some(Box::new(hook)));
+    }
+
+    pub fn clear() {
+        HOOK.with_borrow_mut(|h| *h = None);
+        NO_EXCHANGE.set(false);
+    }
+
+    pub fn disable_exchange() {
+        NO_EXCHANGE.set(true);
+    }
+
+    pub fn exchange_disabled() -> bool {
+        NO_EXCHANGE.get()
     }
 }

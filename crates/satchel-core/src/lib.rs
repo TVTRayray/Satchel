@@ -13,18 +13,19 @@ mod layout;
 mod names;
 mod project;
 mod scan;
+mod swap;
 #[cfg(test)]
 mod tests;
 pub mod text;
 
 pub use api::{
-    Added, Caller, Changed, Destination, FileInfo, Filter, Hit, Input, NewFile, Opened, Registration, Reindexed,
-    Satchel, Scope, SearchResult, Status, Target, TrashEntry, Versions,
+    Added, Caller, Changed, Destination, FileInfo, Filter, Hit, Input, NewFile, Opened, Projects, Registration,
+    Reindexed, Satchel, Scope, SearchResult, Status, Target, TrashEntry, TrashList, UnreadableTrash, Versions,
 };
 pub use config::{Config, Permissions};
 pub use error::{Error, Result};
 pub use index::TEXT_INDEX_LIMIT;
 pub use layout::{VERSION_SIZE_LIMIT, VersionRecord, keeps_versions};
-pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, Usage};
-pub use project::{Project, RepoRef};
+pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, Usage, printable};
+pub use project::{BrokenProject, Project, RepoRef};
 pub use scan::{EXTERNAL, Warning};

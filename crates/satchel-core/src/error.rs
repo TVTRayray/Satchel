@@ -44,7 +44,7 @@ pub enum Error {
     Corrupt(String),
     #[error("{context}：{source}")]
     Io { context: String, source: io::Error },
-    #[error("索引出错：{0}。可运行 satchel reindex 重建")]
+    #[error("索引出错：{0}。索引只是缓存，资料不受影响；可运行 satchel reindex 重建")]
     Index(#[from] rusqlite::Error),
 }
 

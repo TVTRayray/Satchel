@@ -262,6 +262,7 @@ fn each_switch_blocks_its_commands_and_changes_nothing() {
                 vec!["path", path],
                 vec!["versions", "a.md"],
                 vec!["trash"],
+                vec!["reindex"],
             ],
         ),
         (
@@ -285,10 +286,8 @@ fn each_switch_blocks_its_commands_and_changes_nothing() {
                 vec!["search", "theirs", "--all"],
                 vec!["search", "theirs", "--project", "乙方/接口"],
                 vec!["read", "theirs.md", "--project", "乙方/接口"],
-                vec!["read", their_id],
                 vec!["path", their_path],
                 vec!["path", "乙方/接口/日报/工作文档/theirs.md"],
-                vec!["versions", their_id],
                 vec!["trash", "--all"],
                 vec!["trash", "--project", "乙方/接口"],
             ],
@@ -306,6 +305,18 @@ fn each_switch_blocks_its_commands_and_changes_nothing() {
         }
         assert!(env.snapshot("store", &[".tmp"]) == before, "{key} 关闭时有文件变了");
     }
+    // 只写编号时看不出是别的项目的文件，答复与不存在的编号一样。
+    env.permissions("");
+    let (code, message) = env.fail("code", &["read", their_id]);
+    let (missing_code, missing) = env.fail("code", &["read", "aaaaaaaaaaaa"]);
+    assert_eq!((code, message.replace(their_id, "")), (missing_code, missing.replace("aaaaaaaaaaaa", "")));
+    // “查看”关闭时，单开“跨项目访问”也什么都看不到。
+    env.permissions("view = false\ncross_project = true");
+    for args in [&["list", "--all"][..], &["search", "theirs", "--all"], &["trash", "--all"], &["read", their_id]] {
+        let (code, message) = env.fail("code", args);
+        assert!(code == 3 && message.contains("查看"), "{args:?}: {message}");
+    }
+    assert!(env.snapshot("store", &[".tmp"]) == before);
     // 重新打开后全部可用；会改动的命令放在最后。
     env.permissions("cross_project = true");
     for args in cases.iter().filter(|c| c.0 == "view" || c.0 == "cross_project").flat_map(|c| &c.2) {
@@ -375,6 +386,16 @@ fn chinese_search_in_utf8_and_gbk() {
     assert_eq!(search(&["_b"]), ["无关.md"]);
     assert!(search(&["%焦"]).is_empty());
     assert!(search(&["\"换秤\" OR"]).is_empty());
+    // 三个字以上走全文索引，它有自己的查询语法，同样要按字面。
+    env.put("code", "符号.md", "比例(100%)_值 \"引用\" a*b* it's c:\\d {x: 1} -- NOT OR\n".as_bytes());
+    for term in ["(100%)_", "\"引用\"", "a*b*", "it's", "c:\\d", "{x: 1}", "} -- NOT OR", "*b* it"] {
+        assert_eq!(search(&[term]), ["符号.md"], "{term}");
+    }
+    for term in
+        ["100%值", "a*b*c", "引用*", "比例 OR 换秤", "NOT 换秤", "text:比例", "^比例", "比例 + 值", "NEAR(比例 值)"]
+    {
+        assert!(search(&[term]).is_empty(), "{term}");
+    }
     let hits = env.json("code", &["search", "换秤", "--use", "工作文档"]);
     assert_eq!(hits["hits"][0]["lines"][0], serde_json::json!({ "line": 2, "text": "换秤当天取人工录入值" }));
 
@@ -510,6 +531,102 @@ fn configuration_problems_are_explained() {
     assert!(env.dir("home/satchel/个人/code/.project.json").exists());
 }
 
+// ---- 输出 ----
+
+#[test]
+fn control_characters_cannot_forge_records() {
+    let env = Env::new();
+    let name = "x\nzzzzzzzzzzzz  假的\u{1b}[2J\t.md";
+    let dir = env.dir("store/甲方/报表/日报/工作文档");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), "正文\u{1b}[31m换秤\n").unwrap();
+    let clean = |text: &str| assert!(!text.trim_end_matches('\n').chars().any(char::is_control), "{text:?}");
+    let list = env.ok("code", &["list"]);
+    clean(&list);
+    assert!(list.contains("x\\nzzzz"));
+    assert_eq!(env.json("code", &["list"])["files"][0]["name"], name);
+    let search = env.ok("code", &["search", "换秤"]);
+    assert_eq!(search.lines().count(), 2);
+    search.lines().for_each(clean);
+    clean(&env.ok("code", &["tag", name, "--add", "a"]));
+    let (_, message) = env.fail("code", &["read", &format!("没有{name}")]);
+    clean(&message);
+    // 标准输出只有记录，按行取编号可靠。
+    clean(&env.ok("code", &["rm", name]));
+    let trash = env.ok("code", &["trash"]);
+    clean(&trash);
+    clean(&env.ok("code", &["restore", trash.split(' ').next().unwrap()]));
+    // 单个值要能直接使用，原样输出。
+    let files = env.json("code", &["list"]);
+    let path = env.ok("code", &["path", files["files"][0]["id"].as_str().unwrap()]);
+    assert!(Path::new(path.strip_suffix('\n').unwrap()).exists());
+}
+
+#[test]
+fn alerts_go_to_stderr_from_any_command() {
+    let env = Env::new();
+    let lose = |name: &str| {
+        env.put("code", name, b"x");
+        fs::remove_file(env.dir("store/甲方/报表/日报/日志临时").join(name)).unwrap();
+    };
+    let missing: &[&str] = &["read", "没有.md"];
+    for (i, args) in
+        [&["list"][..], &["search", "x"], &["status"], &["reindex"], &["trash"], missing].iter().enumerate()
+    {
+        let name = format!("run{i}.log");
+        lose(&name);
+        let out = env.run("code", args);
+        let (stdout, stderr) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+        assert!(stderr.contains(&name) && stderr.contains("无法恢复"), "{args:?}: {stderr}");
+        assert!(!stdout.contains(&name), "{args:?}: {stdout}");
+        assert!(env.run("code", &["list"]).stderr.is_empty(), "只提示一次");
+
+        lose(&name);
+        let out = env.run("code", &[args, &["--json"][..]].concat());
+        let problems: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(problems["warnings"][0]["path"].as_str().unwrap().ends_with(&name));
+        assert_eq!(problems.get("error").is_some(), !out.status.success());
+        if out.status.success() {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        }
+    }
+}
+
+#[test]
+fn unreadable_records_are_mentioned() {
+    let env = Env::new();
+    env.put("code", "a.md", b"x");
+    let id = env.json("code", &["rm", "a.md"])["deleted"][0]["trash_id"].as_str().unwrap().to_owned();
+    fs::write(env.dir("store/.trash").join(&id).join("entry.json"), "{").unwrap();
+    let out = env.run("code", &["trash"]);
+    assert!(!String::from_utf8(out.stdout).unwrap().contains(&id));
+    assert!(String::from_utf8(out.stderr).unwrap().contains(&id));
+    assert_eq!(env.json("code", &["trash"])["unreadable"][0]["trash_id"], id);
+    assert!(env.ok("code", &["status"]).contains(&id));
+    assert!(env.fail("code", &["restore", &id]).1.contains("损坏"));
+
+    fs::write(env.dir("store/甲方/报表/.project.json"), "{").unwrap();
+    let status = env.ok("code", &["status"]);
+    assert!(status.contains("认不出来") && status.contains(".project.json"), "{status}");
+    assert_eq!(env.json("code", &["status"])["broken_projects"][0]["name"], "报表");
+    let out = env.run("code", &["project", "list"]);
+    assert!(String::from_utf8(out.stderr).unwrap().contains("甲方/报表"));
+    assert_eq!(env.json("code", &["project", "list"])["broken"][0]["client"], "甲方");
+}
+
+#[test]
+fn reserved_names_and_leading_hyphens() {
+    let env = Env::new();
+    for by in ["我", "外部"] {
+        let out = env.pipe("code", &["--by", by, "add", "-", "--name", "a.md"], b"x");
+        assert!(!out.status.success() && String::from_utf8(out.stderr).unwrap().contains("留给"));
+    }
+    // 帮助里写的两种写法确实可用。
+    assert!(env.ok("code", &["--help"]).contains("--name=-x.md"));
+    assert!(env.pipe("code", &["add", "-", "--name=-x.md"], b"x").status.success());
+    assert_eq!(env.ok("code", &["read", "--", "-x.md"]), "x");
+}
+
 #[test]
 fn forbidden_commands_do_not_exist() {
     let env = Env::new();
@@ -581,39 +698,62 @@ fn revision_check_from_the_command_line() {
     assert_eq!(env.ok("code", &["read", "a.md"]), "two");
 }
 
-/// 随机时刻杀掉写入进程，之后数据必须完整可用。
+/// 随机时刻杀掉写入进程。同一个文件反复修改、移动、改名、删除、恢复，
+/// 每次之后都要求：文件只有一份且内容完整，编号和标签不变，被替换的内容都能取回。
 #[test]
 fn killed_writers_leave_a_consistent_store() {
     let env = Env::new();
     let body = |i: usize| format!("{i:04}\n").repeat(40_000);
+    let next = env.dir("home/next");
+    let next = next.to_str().unwrap();
     env.put("code", "a.md", body(0).as_bytes());
-    for i in 1..40usize {
-        fs::write(env.dir("home/next"), body(i)).unwrap();
-        let next = env.dir("home/next");
-        let next = next.to_str().unwrap();
+    env.ok("code", &["tag", "a.md", "--add", "保留"]);
+    let id = env.json("code", &["path", "a.md"])["id"].as_str().unwrap().to_owned();
+    let (mut current, mut killed, mut replaced) = (body(0), 0, 0);
+    for i in 1..=120usize {
+        fs::write(next, body(i)).unwrap();
         let (task, name) = (format!("t{}", i % 3), format!("n{i}.md"));
-        let args = match i % 4 {
-            0 => vec!["write", "a.md", "--from", next],
-            1 => vec!["add", next, "--name", &name],
-            2 => vec!["mv", "a.md", "--task", &task],
-            _ => vec!["tag", "a.md", "--add", &name],
+        let trash = env.json("code", &["trash"]);
+        let trash_id = trash["trash"][0]["trash_id"].as_str().map(str::to_owned);
+        let args = match (&trash_id, i % 5) {
+            (Some(trash_id), 0 | 2) => vec!["restore", trash_id, "--name", &name],
+            (Some(trash_id), _) => vec!["restore", trash_id],
+            (None, 0 | 1) => vec!["write", &id, "--from", next],
+            (None, 2) => vec!["mv", &id, "--task", &task],
+            (None, 3) => vec!["mv", &id, "--name", &name],
+            (None, _) => vec!["rm", &id],
         };
         let mut child = env.command("code", &args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_micros((i as u64 * 7919) % 25_000));
+        std::thread::sleep(std::time::Duration::from_micros((i as u64 * 7919) % 20_000));
         let _ = child.kill();
-        child.wait().unwrap();
+        killed += child.wait().unwrap().code().is_none() as usize;
+        if i % 7 == 0 {
+            fs::remove_dir_all(env.dir("data/satchel")).unwrap();
+        }
 
-        // 每次杀完都能正常使用，每个文件都是某一次的完整内容。
         let files = env.json("code", &["list"]);
         let files = files["files"].as_array().unwrap();
-        assert_eq!(files.iter().filter(|f| f["name"] == "a.md").count(), 1);
-        for file in files {
-            let text = fs::read_to_string(file["path"].as_str().unwrap()).unwrap();
-            let first: usize = text[..4].parse().unwrap();
-            assert!(text == body(first), "{} 内容不完整", file["path"]);
+        let trash = env.json("code", &["trash"]);
+        let trash = trash["trash"].as_array().unwrap();
+        assert_eq!(files.len() + trash.len(), 1, "第 {i} 次 {args:?}：{files:?} {trash:?}");
+        assert_eq!(files.iter().chain(trash).next().unwrap()["tags"][0], "保留", "第 {i} 次 {args:?}");
+        let Some(file) = files.first() else { continue };
+        assert_eq!(file["id"], id.as_str(), "第 {i} 次 {args:?}");
+        let now = fs::read_to_string(file["path"].as_str().unwrap()).unwrap();
+        if now != current {
+            assert!(now == body(i), "第 {i} 次 {args:?}：内容不完整");
+            let versions = env.json("code", &["versions", &id]);
+            let last = versions["versions"].as_array().unwrap().last().unwrap()["n"].to_string();
+            assert!(env.ok("code", &["read", &id, "--version", &last]) == current, "第 {i} 次：旧内容取不回");
+            current = now;
+            replaced += 1;
         }
-        assert!(names(&env.json("code", &["trash"]), "trash").is_empty());
     }
+    // 确认真的杀在了中途，也真的写成过，否则上面什么也没测到。
+    assert!(killed >= 20 && replaced >= 5, "中途被杀 {killed} 次，写成 {replaced} 次");
+    assert_eq!(env.json("code", &["versions", &id])["versions"].as_array().unwrap().len(), replaced);
+    env.ok("code", &["list"]);
+    assert_eq!(fs::read_dir(env.dir("store/.swap")).unwrap().count(), 0);
     for (path, bytes) in env.snapshot("store", &[".tmp"]) {
         if path.extension().is_some_and(|e| e == "json") {
             serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|e| panic!("{path:?}: {e}"));

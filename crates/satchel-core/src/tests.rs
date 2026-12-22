@@ -2,11 +2,13 @@
 
 use crate::{
     config::{Config, Permissions},
+    fsx::hook,
     *,
 };
 use std::{
     fs,
     os::unix::fs::symlink,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -87,6 +89,10 @@ impl Fixture {
         names
     }
 
+    fn alerts(&self, satchel: &Satchel) -> Vec<String> {
+        satchel.take_alerts().unwrap().into_iter().map(|w| format!("{} {}", w.path, w.message)).collect()
+    }
+
     fn drop_index(&self) {
         fs::remove_dir_all(self.dir("index")).unwrap();
     }
@@ -165,6 +171,17 @@ fn logs_and_large_files_keep_no_versions() {
     assert_eq!(f.versions("big.bin").len(), 1);
     fs::write(&big, "小").unwrap();
     assert_eq!(f.versions("big.bin").len(), 1);
+    // 写满真实数据的大文件，经命令和直接改盘都一样；没有留底也要说一声才能放心删。
+    let full: Vec<u8> = (0..VERSION_SIZE_LIMIT as u32 / 4 + 1).flat_map(u32::to_le_bytes).collect();
+    let new = NewFile { task: Some("日报".into()), name: Some("full.bin".into()), ..NewFile::default() };
+    let info = f.agent().add(Input::Reader(&mut full.as_slice()), &new).unwrap().file;
+    assert_eq!((info.size, info.keeps_versions), (full.len() as u64, false));
+    assert!(f.agent().read(&target("full.bin"), None).unwrap().bytes().unwrap().0 == full);
+    assert_eq!(f.write("full.bin", "小").unwrap().saved_version, None);
+    fs::write(&info.path, &full).unwrap();
+    // 变大之前的“小”有留底。
+    assert_eq!(f.versions("full.bin").len(), 1);
+    assert_eq!(f.content("full.bin", Some(1)), "小");
 
     // 日志改成普通文件后开始留版本。
     let to = Destination { name: Some("run.md".into()), ..Destination::default() };
@@ -213,7 +230,7 @@ fn external_rename_keeps_id_tags_and_versions() {
     f.drop_index();
     assert_eq!(f.agent().locate(&target("月报/交付物/b.md")).unwrap().id, id);
     assert_eq!(f.names(), ["b.md"]);
-    assert!(f.agent().trash(&Scope::Current).unwrap().is_empty());
+    assert!(f.agent().trash(&Scope::Current).unwrap().entries.is_empty());
 }
 
 #[test]
@@ -223,7 +240,7 @@ fn external_delete_is_recoverable() {
     f.add("run.log", "日志");
     fs::remove_dir_all(f.disk("")).unwrap();
     assert!(f.names().is_empty());
-    let trash = f.agent().trash(&Scope::Current).unwrap();
+    let trash = f.agent().trash(&Scope::Current).unwrap().entries;
     assert_eq!(trash.len(), 1);
     assert_eq!((trash[0].name.as_str(), trash[0].deleted_by.as_str()), ("a.md", EXTERNAL));
     let restored = f.agent().restore(&trash[0].trash_id, None).unwrap();
@@ -236,7 +253,7 @@ fn external_delete_is_recoverable() {
     fs::write(f.disk("工作文档/a.md"), "二").unwrap();
     assert_eq!(f.agent().locate(&target("a.md")).unwrap().id, id);
     assert_eq!(f.content("a.md", Some(1)), "一");
-    assert!(f.agent().trash(&Scope::Current).unwrap().is_empty());
+    assert!(f.agent().trash(&Scope::Current).unwrap().entries.is_empty());
 }
 
 #[test]
@@ -264,7 +281,7 @@ fn unreadable_directory_is_not_a_deletion() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
     let readable = fs::read_dir(&dir).is_ok();
     let hidden = f.names();
-    let trash = f.agent().trash(&Scope::Current).unwrap();
+    let trash = f.agent().trash(&Scope::Current).unwrap().entries;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     if !readable {
         assert!(hidden.is_empty() && trash.is_empty());
@@ -288,7 +305,7 @@ fn everything_survives_losing_the_index() {
             "{:?}{:?}{:?}{:?}",
             agent.list(&Filter::default()).unwrap(),
             agent.versions(&target("a.md")).unwrap(),
-            agent.trash(&Scope::Current).unwrap(),
+            agent.trash(&Scope::Current).unwrap().entries,
             agent.projects().unwrap()
         )
     };
@@ -350,15 +367,45 @@ fn newer_format_is_left_alone() {
 #[test]
 fn hand_edited_meta_cannot_point_outside() {
     let f = Fixture::new();
-    f.add("a.md", "一");
-    let text = fs::read_to_string(f.disk(".meta.json")).unwrap();
-    let id = f.agent().locate(&target("a.md")).unwrap().id;
-    let bad = text.replace(&id, "../../../../x").replace("}\n  }\n}", "},\n\"../../../x\": 0 }\n}");
-    fs::write(f.disk(".meta.json"), text.replace(&id, "../../../../x")).unwrap();
+    let id = f.add("a.md", "一").id;
     f.write("a.md", "二").unwrap();
-    assert_eq!(f.versions("a.md").len(), 1);
+    let outside = |f: &Fixture| {
+        let mut names: Vec<_> = fs::read_dir(f.dir("")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = outside(&f);
+    let text = fs::read_to_string(f.disk(".meta.json")).unwrap();
+    // 编号会拼成 .versions/files/<编号>.json；这个值正好指向存放路径旁边的 pwn.json。
+    let escaping = text.replace(&id, "../../../pwn");
+    fs::write(f.disk(".meta.json"), &escaping).unwrap();
+    // 索引还在：沿用原编号，旧版本仍对得上。
+    f.write("a.md", "三").unwrap();
+    assert_eq!(f.agent().locate(&target("a.md")).unwrap().id, id);
+    assert_eq!((f.content("a.md", Some(1)), f.content("a.md", Some(2))), ("一".into(), "二".into()));
+    // 索引也没有：换新编号并说明，标签仍在。
+    fs::write(f.disk(".meta.json"), &escaping).unwrap();
+    f.drop_index();
+    let agent = f.agent();
+    let info = agent.locate(&target("a.md")).unwrap();
+    assert_eq!((info.id.len(), info.tags.as_slice()), (12, ["报表".to_owned()].as_slice()));
+    assert!(f.alerts(&agent)[0].contains("编号不正确"));
+    f.write("a.md", "四").unwrap();
+
+    // 位置越界的记录被忽略；哈希不合格的按内容重算，标签仍在。
+    let text = fs::read_to_string(f.disk(".meta.json")).unwrap();
+    let hash = f.agent().locate(&target("a.md")).unwrap().revision;
+    let bad = text.replace(&hash, "../../x");
+    let entry = bad[bad.find("\"工作文档/a.md\"").unwrap()..bad.rfind("}\n  }").unwrap()].to_owned() + "}";
+    let bad =
+        bad.replace("\"files\": {", &format!("\"files\": {{ {},", entry.replace("工作文档/a.md", "../../../../x")));
     fs::write(f.disk(".meta.json"), bad).unwrap();
-    assert_eq!(f.names(), ["a.md"]);
+    let agent = f.agent();
+    assert_eq!(agent.list(&Filter::default()).unwrap().len(), 1);
+    assert_eq!(agent.locate(&target("a.md")).unwrap().tags, ["报表"]);
+    assert!(f.alerts(&agent).iter().any(|a| a.contains("不合格的位置")));
+    f.add("b.md", "x");
+    assert_eq!(outside(&f), before);
 }
 
 // ---- 中断 ----
@@ -374,7 +421,7 @@ fn interrupted_move_keeps_the_same_file() {
     fs::write(f.disk(".meta.json"), old_meta).unwrap();
     f.drop_index();
     assert_eq!(f.agent().locate(&target("a.md")).unwrap().id, id);
-    assert!(f.agent().trash(&Scope::Current).unwrap().is_empty());
+    assert!(f.agent().trash(&Scope::Current).unwrap().entries.is_empty());
 }
 
 #[test]
@@ -387,7 +434,7 @@ fn interrupted_delete_and_restore_settle() {
     fs::write(f.disk(".meta.json"), &meta).unwrap();
     f.drop_index();
     assert!(f.names().is_empty());
-    assert_eq!(f.agent().trash(&Scope::Current).unwrap().len(), 1);
+    assert_eq!(f.agent().trash(&Scope::Current).unwrap().entries.len(), 1);
 
     // 恢复时文件已移回，记录还没写。
     let dir = f.dir("store/.trash").join(&trashed.trash_id);
@@ -395,7 +442,7 @@ fn interrupted_delete_and_restore_settle() {
     let info = f.agent().locate(&target("a.md")).unwrap();
     assert_eq!((info.id, info.tags), (id, vec!["报表".to_owned()]));
     assert!(!dir.exists());
-    assert!(f.agent().trash(&Scope::Current).unwrap().is_empty());
+    assert!(f.agent().trash(&Scope::Current).unwrap().entries.is_empty());
 }
 
 #[test]
@@ -514,7 +561,7 @@ fn symlinks_do_not_lead_outside() {
     // 文件被换成链接：不跟过去，原内容在回收站。
     fs::remove_file(f.disk("工作文档/a.md")).unwrap();
     symlink(outside.join("工作文档/秘密.md"), f.disk("工作文档/a.md")).unwrap();
-    let trash = f.agent().trash(&Scope::Current).unwrap();
+    let trash = f.agent().trash(&Scope::Current).unwrap().entries;
     assert_eq!(code(f.agent().restore(&trash[0].trash_id, None)), "already_exists");
     assert_eq!(fs::read_to_string(outside.join("工作文档/秘密.md")).unwrap(), "秘密");
 }
@@ -584,4 +631,470 @@ fn nothing_is_overwritten() {
     let restored = f.agent().restore(&trashed.trash_id, Some("a 旧.md")).unwrap();
     assert_eq!(fs::read_to_string(restored.path).unwrap(), "一");
     assert_eq!(f.content("b.md", None), "二");
+}
+
+// ---- 与外部软件同时写入 ----
+
+/// 在指定步骤执行一次动作。
+fn at_step(step: &'static str, mut act: impl FnMut() + 'static) {
+    let mut done = false;
+    hook::set(move |now| {
+        if now == step && !done {
+            done = true;
+            act();
+        }
+    });
+}
+
+/// 像多数编辑器那样，写到旁边再改名覆盖。
+fn editor_save(file: &Path, content: &str) {
+    let tmp = file.with_file_name(".editor-tmp");
+    fs::write(&tmp, content).unwrap();
+    fs::rename(&tmp, file).unwrap();
+}
+
+/// 当前内容、旧版本和回收站里的全部内容。
+fn everything(f: &Fixture, name: &str) -> Vec<String> {
+    let mut all = vec![f.content(name, None)];
+    all.extend(f.versions(name).iter().map(|v| f.content(name, Some(v.n))));
+    for entry in f.agent().trash(&Scope::Current).unwrap().entries {
+        let file = f.dir("store/.trash").join(entry.trash_id).join("file").join(entry.name);
+        all.push(fs::read_to_string(file).unwrap());
+    }
+    all.sort();
+    all
+}
+
+fn swap_is_empty(f: &Fixture) -> bool {
+    fs::read_dir(f.dir("store/.swap")).unwrap().count() == 0
+}
+
+#[test]
+fn external_save_just_before_the_swap_wins() {
+    for exchange in [true, false] {
+        for (in_place, name) in [(true, "a.md"), (false, "a.md"), (true, "a.log"), (false, "a.log")] {
+            let f = Fixture::new();
+            let file = f.add(name, "原来").path;
+            if !exchange {
+                hook::disable_exchange();
+            }
+            at_step("swap-ready", move || match in_place {
+                true => fs::write(&file, "外部保存").unwrap(),
+                false => editor_save(&file, "外部保存"),
+            });
+            let result = f.write(name, "agent 写入");
+            hook::clear();
+            assert_eq!(code(result), "busy", "{name} exchange={exchange}");
+            assert_eq!(f.content(name, None), "外部保存");
+            assert!(swap_is_empty(&f));
+            let expected: &[&str] = if name == "a.md" { &["原来", "外部保存"] } else { &["外部保存"] };
+            assert_eq!(everything(&f, name), expected);
+            // 重试就能写进去，外部那份成为旧版本。
+            f.write(name, "agent 写入").unwrap();
+            assert_eq!(f.content(name, None), "agent 写入");
+        }
+    }
+}
+
+#[test]
+fn repeated_external_saves_keep_the_newest_in_place() {
+    // 每次保存都覆盖当时在原位置的内容；`kept` 是没有被外部自己覆盖掉的那些。
+    let cases: [(&[&str], &str, &[&str]); 3] = [
+        (&["swap-ready", "swapped"], "外部2", &["原来", "外部1", "外部2"]),
+        (&["swap-ready", "swapped-back"], "外部2", &["原来", "外部2"]),
+        (&["swap-ready", "swapped", "swapped-back"], "外部3", &["原来", "外部2", "外部3"]),
+    ];
+    for (steps, newest, kept) in cases {
+        let f = Fixture::new();
+        let file = f.add("a.md", "原来").path;
+        let mut n = 0;
+        hook::set(move |step| {
+            if steps.contains(&step) {
+                n += 1;
+                editor_save(&file, &format!("外部{n}"));
+            }
+        });
+        let result = f.write("a.md", "agent 写入");
+        hook::clear();
+        assert_eq!(code(result), "busy");
+        assert_eq!(f.content("a.md", None), newest, "{steps:?}");
+        let mut kept: Vec<String> = kept.iter().map(|s| s.to_string()).collect();
+        kept.sort();
+        assert_eq!(everything(&f, "a.md"), kept, "{steps:?}");
+        assert!(swap_is_empty(&f));
+    }
+}
+
+#[test]
+fn file_removed_during_the_swap_is_not_recreated() {
+    for exchange in [true, false] {
+        let f = Fixture::new();
+        let file = f.add("a.md", "原来").path;
+        if !exchange {
+            hook::disable_exchange();
+        }
+        at_step("swap-ready", move || fs::remove_file(&file).unwrap());
+        let result = f.write("a.md", "agent 写入");
+        hook::clear();
+        assert_eq!(code(result), "busy");
+        assert!(f.names().is_empty() && swap_is_empty(&f));
+        assert_eq!(f.agent().trash(&Scope::Current).unwrap().entries.len(), 1);
+    }
+}
+
+/// 展开栈时没有任何收尾代码会碰 `.swap`，等同于进程在这一步被杀。
+fn killed_at(f: &Fixture, step: &'static str, act: impl FnOnce(&Satchel)) {
+    let satchel = f.agent();
+    let result = catch_unwind(AssertUnwindSafe(|| act(&satchel)));
+    hook::clear();
+    assert!(result.is_err(), "没有走到 {step}");
+}
+
+#[test]
+fn killed_during_a_swap_loses_nothing() {
+    // 外部是否在交换前抢先保存 × 是否支持交换 × 在哪一步被杀
+    for (exchange, step) in
+        [(true, "swap-ready"), (true, "swapped"), (true, "swapped-back"), (false, "swap-ready"), (false, "moved-aside")]
+    {
+        for outside in [false, true] {
+            if step == "swapped-back" && !outside {
+                continue;
+            }
+            let f = Fixture::new();
+            let info = f.add("a.md", "原来");
+            if !exchange {
+                hook::disable_exchange();
+            }
+            let file = info.path.clone();
+            hook::set(move |now| {
+                if now == "swap-ready" && outside {
+                    editor_save(&file, "外部保存");
+                }
+                if now == step {
+                    panic!("模拟被杀");
+                }
+            });
+            killed_at(&f, step, |s| {
+                let _ = s.write(&target("a.md"), Input::Reader(&mut "agent 写入".as_bytes()));
+            });
+            let case = format!("exchange={exchange} step={step} outside={outside}");
+            assert_eq!(f.agent().locate(&target("a.md")).unwrap().id, info.id, "{case}");
+            assert!(swap_is_empty(&f), "{case}");
+            let all = everything(&f, "a.md");
+            assert!(all.contains(&"原来".to_owned()), "{case}: {all:?}");
+            assert_eq!(all.contains(&"外部保存".to_owned()), outside, "{case}: {all:?}");
+        }
+    }
+}
+
+#[test]
+fn killed_while_clearing_a_swap_leaves_nothing_behind() {
+    for exchange in [true, false] {
+        for nth in 1..=3 {
+            let f = Fixture::new();
+            f.add("a.md", "原来");
+            if !exchange {
+                hook::disable_exchange();
+            }
+            let mut left = nth;
+            hook::set(move |now| {
+                left -= (now == "discarding") as i32;
+                assert_ne!(left, 0, "模拟被杀");
+            });
+            killed_at(&f, "discarding", |s| {
+                let _ = s.write(&target("a.md"), Input::Reader(&mut "agent 写入".as_bytes()));
+            });
+            let case = format!("exchange={exchange} 删到第 {nth} 个");
+            assert_eq!(everything(&f, "a.md"), ["agent 写入", "原来"], "{case}");
+            assert!(swap_is_empty(&f), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_swap_that_cannot_be_finished_is_kept_and_announced() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    let outside = r#"{"format":1,"path":"../x","old":{},"new_hash":""}"#;
+    for record in [None, Some("{"), Some(outside)] {
+        let dir = f.dir("store/.swap/aaaaaaaaaaaa");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("held"), "说不清来历的内容").unwrap();
+        if let Some(record) = record {
+            fs::write(dir.join("record.json"), record).unwrap();
+        }
+        let s = f.agent();
+        s.list(&Filter::default()).unwrap();
+        let alerts = s.take_alerts().unwrap();
+        assert!(alerts.iter().any(|a| a.message.contains(dir.to_str().unwrap())), "{record:?}: {alerts:?}");
+        assert!(dir.join("held").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn external_save_while_a_lost_baseline_is_rebuilt() {
+    let f = Fixture::new();
+    let file = f.add("a.md", "原来").path;
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    f.names();
+    fs::remove_dir_all(f.dir("store/.versions/objects")).unwrap();
+    at_step("swap-ready", move || fs::write(&file, "外部保存").unwrap());
+    let result = f.write("a.md", "agent 写入");
+    hook::clear();
+    assert_eq!(code(result), "busy");
+    assert_eq!(everything(&f, "a.md"), ["原来", "外部保存"]);
+}
+
+#[test]
+fn killed_while_restoring_under_another_name() {
+    let f = Fixture::new();
+    let id = f.add("a.md", "一").id;
+    f.write("a.md", "二").unwrap();
+    let trashed = f.agent().delete(&target("a.md")).unwrap();
+    f.add("a.md", "占位");
+    hook::set(|step| assert_ne!(step, "restored", "模拟被杀"));
+    killed_at(&f, "restored", |s| drop(s.restore(&trashed.trash_id, Some("b.md"))));
+    let info = f.agent().locate(&target("b.md")).unwrap();
+    assert_eq!((info.id, info.tags), (id, vec!["报表".to_owned()]));
+    assert_eq!(f.content("b.md", Some(1)), "一");
+    assert!(!f.dir("store/.trash").join(&trashed.trash_id).exists());
+
+    // 只记下了去向、还没移动就中断：仍在回收站，显示原位置。
+    let trashed = f.agent().delete(&target("b.md")).unwrap();
+    assert_eq!(code(f.agent().restore(&trashed.trash_id, Some("a.md"))), "already_exists");
+    let entries = f.agent().trash(&Scope::Current).unwrap().entries;
+    assert_eq!((entries.len(), entries[0].name.as_str()), (1, "b.md"));
+    f.agent().restore(&trashed.trash_id, None).unwrap();
+}
+
+// ---- 提示 ----
+
+#[test]
+fn alerts_wait_for_someone_who_may_see_them() {
+    let mut f = Fixture::new();
+    f.add("run.log", "日志");
+    let other = |f: &Fixture| f.open(Caller::agent("Pi").unwrap(), Some(&f.dir("other"))).unwrap();
+    fs::remove_file(f.disk("日志临时/run.log")).unwrap();
+    // 先扫描到的是另一个项目里的命令：看不到，也不能就此丢掉。
+    let theirs = other(&f);
+    theirs.list(&Filter::default()).unwrap();
+    assert!(f.alerts(&theirs).is_empty());
+    // “查看”关闭时同样不给，也不丢。
+    f.permissions.view = false;
+    f.add("a.md", "一");
+    let blind = f.agent();
+    assert!(f.alerts(&blind).is_empty());
+    f.permissions.view = true;
+    let ours = f.agent();
+    ours.list(&Filter::default()).unwrap();
+    let alerts = f.alerts(&ours);
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("run.log") && alerts[0].contains("无法恢复"), "{alerts:?}");
+    // 只说一次。
+    ours.list(&Filter::default()).unwrap();
+    assert!(f.alerts(&ours).is_empty());
+}
+
+#[test]
+fn losing_tags_is_announced() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    // 索引还在：标签能恢复，也要说明文件被另存。
+    fs::write(f.disk(".meta.json"), "{ 坏了").unwrap();
+    let agent = f.agent();
+    assert_eq!(agent.list(&Filter::default()).unwrap()[0].tags, ["报表"]);
+    let alerts = f.alerts(&agent);
+    assert!(alerts[0].contains(".meta.json.bad-") && alerts[0].contains("已从索引恢复"), "{alerts:?}");
+    // 索引也没了：明说丢了什么。
+    fs::write(f.disk(".meta.json"), "{ 坏了").unwrap();
+    f.drop_index();
+    let agent = f.agent();
+    assert!(agent.list(&Filter::default()).unwrap()[0].tags.is_empty());
+    assert!(f.alerts(&agent)[0].contains("有 1 个文件"));
+    // 版本记录损坏。
+    f.write("a.md", "二").unwrap();
+    let id = f.agent().locate(&target("a.md")).unwrap().id;
+    fs::write(f.dir("store/.versions/files").join(format!("{id}.json")), "坏了").unwrap();
+    let agent = f.agent();
+    agent.write(&target("a.md"), Input::Reader(&mut "三".as_bytes())).unwrap();
+    assert!(f.alerts(&agent)[0].contains("版本记录损坏"));
+}
+
+#[test]
+fn broken_trash_and_registration_are_reported() {
+    let mut f = Fixture::new();
+    f.add("a.md", "一");
+    let id = f.agent().delete(&target("a.md")).unwrap().trash_id;
+    let entry = f.dir("store/.trash").join(&id).join("entry.json");
+    let good = fs::read_to_string(&entry).unwrap();
+    let other = |f: &Fixture| f.open(Caller::agent("Pi").unwrap(), Some(&f.dir("other"))).unwrap();
+    let seen = |s: &Satchel| {
+        let list = s.trash(&Scope::Current).unwrap();
+        assert!(list.entries.is_empty());
+        let counts = [
+            list.unreadable.len(),
+            s.status().unwrap().unreadable_trash.len(),
+            s.reindex().unwrap().unreadable_trash.len(),
+        ];
+        assert!(counts.iter().all(|c| *c == counts[0]));
+        counts[0]
+    };
+    // 完全读不出来：不知道属于谁，都提示，但只有编号。
+    fs::write(&entry, "{ 坏了").unwrap();
+    assert_eq!((seen(&f.agent()), seen(&other(&f))), (1, 1));
+    assert_eq!(code(f.agent().restore(&id, None)), "corrupt");
+    assert_eq!(fs::read_to_string(entry.with_file_name("file").join("a.md")).unwrap(), "一");
+    // 看得出属于哪个项目时，只告诉能看到的人。
+    fs::write(&entry, good.replace("\"deleted_at\"", "\"x\"")).unwrap();
+    assert_eq!((seen(&f.agent()), seen(&other(&f))), (1, 0));
+    assert_eq!(code(other(&f).restore(&id, None)), "not_found");
+
+    fs::write(f.dir("store/甲方/报表/.project.json"), "{ 坏了").unwrap();
+    f.permissions.view = false;
+    let agent = f.agent();
+    let status = agent.status().unwrap();
+    assert!(status.current.is_none());
+    assert_eq!(status.broken_projects[0].name.to_string(), "甲方/报表");
+    assert_eq!(agent.projects().unwrap().broken.len(), 1);
+    let again = Registration { client: Some("甲方".into()), name: Some("报表".into()), repos: vec![f.dir("code")] };
+    assert_eq!(code(agent.register(&again)), "corrupt");
+}
+
+// ---- 看不到的项目 ----
+
+#[test]
+fn hidden_projects_answer_the_same_whether_or_not_a_file_exists() {
+    let mut f = Fixture::new();
+    let new = |name: &str| NewFile {
+        project: Some("乙方/接口".parse().unwrap()),
+        task: Some("机密".into()),
+        name: Some(name.into()),
+        ..NewFile::default()
+    };
+    let theirs = f.human().add(Input::Reader(&mut "一".as_bytes()), &new("s.md")).unwrap().file;
+    f.human().add(Input::Reader(&mut "一".as_bytes()), &new("same.md")).unwrap();
+    f.add("same.md", "我的");
+    symlink("/", theirs.path.with_file_name("link")).unwrap();
+    let nowhere = f.dir("nowhere");
+    fs::create_dir(&nowhere).unwrap();
+    let base = theirs.path.parent().unwrap().to_str().unwrap().to_owned();
+    // 每一对里前一个存在、后一个不存在。
+    let pairs = [
+        ("乙方/接口/机密/工作文档/s.md".to_owned(), "乙方/接口/机密/工作文档/没有.md".to_owned()),
+        (format!("{base}/s.md"), format!("{base}/没有.md")),
+        (format!("{base}/link"), format!("{base}/没有")),
+        (theirs.id.clone(), "aaaaaaaaaaaa".to_owned()),
+        ("s.md".to_owned(), "没有.md".to_owned()),
+        ("机密/工作文档/s.md".to_owned(), "机密/工作文档/没有.md".to_owned()),
+    ];
+    let answers = |s: &Satchel, file: &str| {
+        let t = target(file);
+        let to = Destination { name: Some("x.md".into()), ..Destination::default() };
+        let source = NewFile { name: Some("x.md".into()), ..NewFile::default() };
+        [
+            s.read(&t, None).err(),
+            s.locate(&t).err(),
+            s.versions(&t).err(),
+            s.write(&t, Input::Reader(&mut "x".as_bytes())).err(),
+            s.relocate(&t, &to).err(),
+            s.tag(&t, &["x".into()], &[]).err(),
+            s.delete(&t).err(),
+            s.restore(file, None).err(),
+            // 只有绝对路径在这里有意义。
+            Path::new(file).is_absolute().then(|| s.add(Input::Path(Path::new(file)), &source).err()).flatten(),
+        ]
+        .map(|e| e.map(|e| (e.code(), e.to_string().replace(file, "<文件>"))))
+    };
+    for view in [true, false] {
+        f.permissions.view = view;
+        for cwd in [f.dir("code"), nowhere.clone()] {
+            let satchel = f.open(Caller::agent("Pi").unwrap(), Some(&cwd)).unwrap();
+            for (exists, missing) in &pairs {
+                let (a, b) = (answers(&satchel, exists), answers(&satchel, missing));
+                assert!(a[..8].iter().all(Option::is_some), "{exists}: {a:?}");
+                assert_eq!(a, b, "{exists} 与 {missing} 的答复不同");
+            }
+        }
+    }
+    f.permissions.view = true;
+    // 重名只算看得到的：当前项目里只有一个 same.md。
+    assert_eq!(f.content("same.md", None), "我的");
+    // 打开跨项目访问后照常可看，仍不能写。
+    f.permissions.cross_project = true;
+    f.agent().read(&target(&pairs[0].0), None).unwrap();
+    assert_eq!(code(f.agent().delete(&target(&theirs.id))), "permission_denied");
+}
+
+#[test]
+fn reindex_follows_the_view_switch_and_counts_only_visible_files() {
+    let mut f = Fixture::new();
+    f.add("a.md", "一");
+    let new =
+        NewFile { project: Some("乙方/接口".parse().unwrap()), name: Some("b.md".into()), ..NewFile::default() };
+    f.human().add(Input::Reader(&mut "二".as_bytes()), &new).unwrap();
+    symlink("/", f.dir("store/乙方/接口/未归类/链接")).unwrap();
+    let count = |s: Satchel| s.reindex().map(|r| (r.files, r.warnings.len())).unwrap();
+    assert_eq!(count(f.agent()), (1, 0));
+    assert_eq!(count(f.open(Caller::agent("Pi").unwrap(), Some(&f.dir("index"))).unwrap()), (0, 0));
+    assert_eq!(count(f.human()), (2, 1));
+    f.permissions.cross_project = true;
+    assert_eq!(count(f.agent()), (2, 1));
+    f.permissions.view = false;
+    assert_eq!(code(f.agent().reindex()), "permission_denied");
+    // 自动重建不受影响。
+    f.drop_index();
+    f.add("c.md", "三");
+    f.permissions.view = true;
+    assert_eq!(f.names(), ["a.md", "c.md"]);
+}
+
+#[test]
+fn reserved_labels_are_refused() {
+    for label in ["我", "外部", " 我 ", "我\u{200b}", "“外部”", "", "a\nb"] {
+        assert!(Caller::agent(label).is_err(), "{label:?}");
+    }
+    for label in ["Claude", "我的脚本", "外部工具"] {
+        Caller::agent(label).unwrap();
+    }
+}
+
+// ---- 误导性的提示 ----
+
+#[test]
+fn hopeless_index_and_marker_get_useful_advice() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    let db = fs::read_dir(f.dir("index")).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().unwrap() == "db");
+    let db = db.unwrap();
+    f.drop_index();
+    fs::create_dir_all(db.join("占位")).unwrap();
+    for message in
+        [f.agent().list(&Filter::default()).unwrap_err().to_string(), f.agent().reindex().unwrap_err().to_string()]
+    {
+        assert!(message.contains(db.to_str().unwrap()) && !message.contains("satchel reindex"), "{message}");
+    }
+    f.drop_index();
+
+    let marker = f.dir("store/.satchel.json");
+    fs::write(&marker, "坏了").unwrap();
+    let broken = f.open(Caller::human(), None).err().unwrap();
+    assert_eq!(broken.code(), "bad_root");
+    fs::remove_file(&marker).unwrap();
+    for message in [broken.to_string(), f.open(Caller::human(), None).err().unwrap().to_string()] {
+        assert!(message.contains("{\"format\": 1}"), "{message}");
+    }
+    // 照提示做就能恢复。
+    fs::write(&marker, "{\"format\": 1}").unwrap();
+    assert_eq!(f.names(), ["a.md"]);
+}
+
+#[test]
+fn stored_file_as_a_source_gets_fitting_advice() {
+    let f = Fixture::new();
+    let path = f.add("a.md", "一").path;
+    let write = f.agent().write(&target("a.md"), Input::Path(&path)).unwrap_err().to_string();
+    assert!(write.contains("satchel revert") && !write.contains("再存一次"), "{write}");
+    let add = f.agent().add(Input::Path(&path), &NewFile::default()).unwrap_err().to_string();
+    assert!(add.contains("satchel mv"), "{add}");
 }
