@@ -7,6 +7,7 @@ mod find;
 mod kind;
 mod listing;
 mod load;
+mod memory;
 mod picture;
 mod preview;
 mod shell;

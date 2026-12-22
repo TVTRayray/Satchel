@@ -6455,6 +6455,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "jiff",
+ "libc",
  "memchr",
  "notify",
  "satchel-core",

@@ -6,6 +6,7 @@ use crate::{
     find,
     kind::{Kind, Opener},
     load::{self, Content, ENCODINGS, Options, SMALL_TEXT, TextDoc},
+    memory,
     picture::{Picture, Zoom},
     store::Store,
     table_view::Sheet,
@@ -173,6 +174,7 @@ impl Preview {
             (Some(old), Some(new)) => old.revision != new.revision || old.path != new.path || old.name != new.name,
             _ => true,
         };
+        let hurried = self.file.is_some() && matches!(self.view, View::Loading);
         self.file = file;
         cx.notify();
         if same {
@@ -182,7 +184,6 @@ impl Preview {
             return;
         }
         // 旧内容必须立刻撤下，不能等新内容读完。
-        let hurried = matches!(self.view, View::Loading) && self.file.is_some();
         self.clear(window, cx);
         self.options = Options::default();
         self.wrap = None;
@@ -316,7 +317,7 @@ impl Preview {
         cx.notify();
     }
 
-    /// GPUI 不会自己释放图片：解码结果留在资源缓存里，纹理留在显存里。
+    /// 旧内容交到这里就算用完了。GPUI 不会自己释放图片：解码结果留在资源缓存里，纹理留在显存里。
     fn release(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         match view {
             View::Picture(picture) => picture.borrow_mut().release(window),
@@ -330,8 +331,10 @@ impl Preview {
                     cx.remove_asset::<ImgResourceLoader>(&resource);
                 }
             }
-            _ => {}
+            View::Text(_) | View::Table(_) => {}
+            View::Loading | View::Unavailable(_) | View::Failed(_) => return,
         }
+        memory::give_back_soon(cx);
     }
 
     fn build(&mut self, content: Content, old: View, keep: bool, window: &mut Window, cx: &mut Context<Self>) -> View {

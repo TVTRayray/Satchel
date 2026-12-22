@@ -4,7 +4,7 @@
 //! 有了逐级副本，任何显示比例都能找到一份只需再缩小不到一半的。
 
 use gpui_kit::{Bounds, Corners, Pixels, Point, RenderImage, Window, point, px, size};
-use image::{DynamicImage, Frame, ImageDecoder, ImageError, ImageReader, RgbaImage, imageops, metadata::Orientation};
+use image::{DynamicImage, Frame, ImageDecoder, ImageError, ImageReader, RgbaImage, metadata::Orientation};
 use std::{
     fs::File,
     io::{BufReader, ErrorKind},
@@ -71,6 +71,10 @@ impl Picture {
 
     fn new(mut image: RgbaImage) -> Picture {
         let (width, height) = image.dimensions();
+        // 纹理要 BGRA。
+        for pixel in image.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
         let mut levels = Vec::new();
         loop {
             let (w, h) = image.dimensions();
@@ -78,7 +82,7 @@ impl Picture {
             if w.max(h) <= 512 {
                 break;
             }
-            image = imageops::thumbnail(&image, (w / 2).max(1), (h / 2).max(1));
+            image = half(&image);
         }
         Picture { width, height, levels, zoom: Zoom::FitWidth, offset: Point::default(), viewport: Bounds::default() }
     }
@@ -187,17 +191,42 @@ impl Picture {
     }
 }
 
+/// 每 2×2 个像素取平均。通用的缩放函数处理大图要慢好几倍。
+fn half(image: &RgbaImage) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+    let row = |y: u32| {
+        let stride = width as usize * 4;
+        &image.as_raw()[y.min(height - 1) as usize * stride..][..stride]
+    };
+    // 只有 1 像素宽时，左右取同一个。
+    let right = if width > 1 { 4 } else { 0 };
+    let mut out = vec![0; w as usize * h as usize * 4];
+    for (y, line) in out.chunks_exact_mut(w as usize * 4).enumerate() {
+        let (above, below) = (row(y as u32 * 2), row(y as u32 * 2 + 1));
+        for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+            let (a, b) = (&above[x * 8..][..right + 4], &below[x * 8..][..right + 4]);
+            for c in 0..4 {
+                let sum = a[c] as u16 + a[right + c] as u16 + b[c] as u16 + b[right + c] as u16;
+                pixel[c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(w, h, out).expect("长度就是按宽高算的")
+}
+
 fn tiles(image: &RgbaImage) -> Vec<Tile> {
     let (width, height) = image.dimensions();
     let mut tiles = Vec::new();
     for y in (0..height).step_by(TILE as usize) {
         for x in (0..width).step_by(TILE as usize) {
             let area = Bounds::new(point(x, y), size(TILE.min(width - x), TILE.min(height - y)));
-            let mut part = imageops::crop_imm(image, x, y, area.size.width, area.size.height).to_image();
-            // 纹理要 BGRA。
-            for pixel in part.pixels_mut() {
-                pixel.0.swap(0, 2);
+            let (w, h) = (area.size.width as usize, area.size.height as usize);
+            let mut part = Vec::with_capacity(w * h * 4);
+            for line in image.as_raw().chunks_exact(width as usize * 4).skip(y as usize).take(h) {
+                part.extend_from_slice(&line[x as usize * 4..][..w * 4]);
             }
+            let part = RgbaImage::from_raw(w as u32, h as u32, part).expect("长度就是按宽高算的");
             tiles.push(Tile { area, image: Arc::new(RenderImage::new(vec![Frame::new(part)])), on_gpu: false });
         }
     }
@@ -222,6 +251,17 @@ mod tests {
         assert_eq!(p.levels[p.level(800.)].width, 1250);
         assert_eq!(p.levels[p.level(5000.)].width, 5000);
         assert_eq!(p.levels[p.level(10000.)].width, 5000);
+    }
+
+    #[test]
+    fn smaller_copies_are_averages() {
+        // 5×3，奇数边舍去最后一列和一行。
+        let image = RgbaImage::from_fn(5, 3, |x, y| image::Rgba([(x * 10) as u8, (y * 100) as u8, 7, 255]));
+        let small = half(&image);
+        assert_eq!(small.dimensions(), (2, 1));
+        assert_eq!((small.get_pixel(0, 0).0, small.get_pixel(1, 0).0), ([5, 50, 7, 255], [25, 50, 7, 255]));
+        assert_eq!(half(&RgbaImage::new(1, 9)).dimensions(), (1, 4));
+        assert_eq!(half(&RgbaImage::new(9, 1)).dimensions(), (4, 1));
     }
 
     #[test]

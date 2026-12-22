@@ -32,19 +32,22 @@ impl CsvData {
             columns: 0,
             encoding: text.encoding,
             lossy: text.lossy,
-            data: String::with_capacity(text.content.len()),
+            data: String::new(),
             ends: Vec::new(),
             rows: vec![0],
         };
-        let mut record = csv::StringRecord::new();
-        while reader.read_record(&mut record).map_err(|e| format!("CSV 解析失败：{e}"))? {
+        let mut data = Vec::with_capacity(text.content.len());
+        let mut record = csv::ByteRecord::new();
+        while reader.read_byte_record(&mut record).map_err(|e| format!("CSV 解析失败：{e}"))? {
             for field in &record {
-                table.data.push_str(field);
-                table.ends.push(table.data.len() as u32);
+                data.extend_from_slice(field);
+                table.ends.push(data.len() as u32);
             }
             table.rows.push(table.ends.len() as u32);
             table.columns = table.columns.max(record.len());
         }
+        // 只在分隔符和引号处切开，仍是合法的 UTF-8；整体查一次比逐行查快。
+        table.data = String::from_utf8(data).map_err(|e| format!("CSV 解析失败：{e}"))?;
         Ok(table)
     }
 

@@ -411,3 +411,17 @@ fn icons_come_from_the_bundle() {
     use gpui_kit::AssetSource as _;
     assert!(assets::AppAssets.load("icons/search.svg").unwrap().is_some());
 }
+
+#[gpui_kit::test]
+async fn leaving_a_file_releases_its_editor(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "select 1");
+    f.add("b.md", "文档");
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.sql").await;
+    ui.until_shows(cx, "select 1").await;
+    let editor = cx.update(|cx| ui.shell.read(cx).preview.read(cx).editor().unwrap().downgrade());
+    ui.open(cx, "b.md").await;
+    ui.until_shows(cx, "文档").await;
+    ui.until(cx, |_, _| editor.upgrade().is_none()).await;
+}
