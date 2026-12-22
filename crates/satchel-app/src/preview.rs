@@ -39,7 +39,7 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// 方向键一次滚动多少。
@@ -443,7 +443,9 @@ impl Preview {
             self.wrapping = true;
             cx.on_next_frame(window, move |_, window, cx| {
                 cx.on_next_frame(window, move |this, window, cx| {
+                    let started = Instant::now();
                     editor.update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
+                    trace::log(|| format!("换行排版 {} ms", started.elapsed().as_millis()));
                     this.wrapping = false;
                     cx.notify();
                 });

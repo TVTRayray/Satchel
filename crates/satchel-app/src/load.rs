@@ -51,6 +51,8 @@ pub struct TextDoc {
     /// 有不能按这种编码解出的字节。
     pub lossy: bool,
     pub language: &'static str,
+    /// 本来要排版显示，因为太大只给源码。
+    pub unrendered: bool,
     /// 只读了首尾时，中间省略的字节数。
     pub omitted: u64,
     /// 因为太长而只显示开头的行数。
@@ -78,6 +80,9 @@ impl TextDoc {
                 "有 {} 行超过 {LINE_LIMIT} 字，只显示每行的开头。查找不包括没显示的部分。",
                 self.clipped
             ));
+        }
+        if self.unrendered {
+            notes.push(format!("文档超过 {}，只显示源码。", size(SMALL_TEXT as u64)));
         }
         notes.extend(lossy_note(self.lossy, self.encoding));
         notes
@@ -111,10 +116,12 @@ pub fn load(file: &FileInfo, opened: Opened, options: &Options) -> Result<Conten
             .or_else(|reason| Ok(Content::Unavailable(format!("图片打不开：{reason}。")))),
         Kind::Csv if opened.size <= CSV_LIMIT && !options.source => load_table(file, opened, options),
         _ => {
-            let Some(doc) = load_text(file, opened, options)? else {
+            let Some(mut doc) = load_text(file, opened, options)? else {
                 return Ok(Content::Unavailable("内容不是文本，不能在软件里预览。".into()));
             };
-            let render = kind == Kind::Markdown && !options.source && doc.whole() && doc.text.len() <= SMALL_TEXT;
+            let wanted = kind == Kind::Markdown && !options.source && doc.whole();
+            let render = wanted && doc.text.len() <= SMALL_TEXT;
+            doc.unrendered = wanted && !render;
             Ok(if render { Content::Markdown(doc) } else { Content::Text(doc) })
         }
     }
@@ -303,7 +310,8 @@ mod tests {
         let source = Options { source: true, ..auto() };
         assert_eq!(text(load_bytes("a.md", b"# x", &source)).language, "markdown");
         let big = "# x\n".repeat(SMALL_TEXT / 4 + 1);
-        assert_eq!(text(load_bytes("a.md", big.as_bytes(), &auto())).text.len(), big.len());
+        let doc = text(load_bytes("a.md", big.as_bytes(), &auto()));
+        assert!(doc.text.len() == big.len() && doc.notes()[0].contains("只显示源码"));
     }
 
     #[test]
