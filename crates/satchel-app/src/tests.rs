@@ -514,6 +514,15 @@ async fn an_unreadable_task_is_named_and_explained(cx: &mut TestAppContext) {
         assert!(explained(label(w, "gone")), "{}", label(w, "gone"));
     });
     // 点到那个任务，说明原因，而不是“还没有文件”。
+    // 期间不去别处看，修好后自动接着看原来的文件。
+    fs::write(&record, &good).unwrap();
+    ui.refresh(cx);
+    ui.until_shows(cx, "正文").await;
+    ui.act(cx, |w, _| assert!(w.try_find("gone").is_none()));
+    fs::write(&record, r#"{ "format": 2 }"#).unwrap();
+    ui.refresh(cx);
+    ui.until(cx, |w, _| w.try_find("gone").is_some()).await;
+
     let place = Place::Task(satchel_core::ProjectName::new("演示客户", "报表").unwrap(), "日报".into());
     ui.act(cx, |w, cx| ui.shell.update(cx, |s, cx| s.go(place, w, cx)));
     ui.until(cx, |w, _| explained(label(w, "no-rows"))).await;

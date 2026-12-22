@@ -158,7 +158,8 @@ fn relevant(root: &Path, config: &Path, event: &Event) -> bool {
         || event.paths.iter().any(|path| match path.strip_prefix(root) {
             Ok(inside) => {
                 let top = inside.iter().next().and_then(|n| n.to_str()).unwrap_or_default();
-                !top.starts_with('.') || top.starts_with(".alerts")
+                // 命令行说了一条新情况、或情况解决时会改 .told.json，界面也要跟着更新。
+                !top.starts_with('.') || top.starts_with(".alerts") || top == ".told.json"
             }
             Err(_) => path == config,
         })
@@ -178,7 +179,9 @@ mod tests {
             relevant(Path::new("/s"), Path::new("/c/config.toml"), &Event::new(kind).add_path(path.into()))
         };
         let modify = EventKind::Modify(ModifyKind::Any);
-        for path in ["/s", "/s/甲方", "/s/甲方/报表/日报/.meta.json", "/s/.alerts.json", "/c/config.toml"] {
+        for path in
+            ["/s", "/s/甲方", "/s/甲方/报表/日报/.meta.json", "/s/.alerts.json", "/s/.told.json", "/c/config.toml"]
+        {
             assert!(check(path, modify), "{path}");
         }
         for path in ["/s/.lock", "/s/.tmp/a", "/s/.versions/objects/a", "/c/other.toml"] {

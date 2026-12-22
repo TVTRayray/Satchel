@@ -47,6 +47,12 @@ const MEDIUM: Pixels = px(940.);
 /// 再窄就只显示列表和详情中的一个。
 const NARROW: Pixels = px(680.);
 
+struct Gone {
+    id: String,
+    name: String,
+    why: String,
+}
+
 pub struct Shell {
     store: Store,
     changed: async_channel::Sender<()>,
@@ -60,8 +66,8 @@ pub struct Shell {
     finder: Finder,
     input: Entity<InputState>,
     selected: Option<String>,
-    /// 刚才还选中、现在已经不在的文件，以及怎么回事。
-    gone: Option<(String, String)>,
+    /// 刚才还选中、现在已经不在的文件。
+    gone: Option<Gone>,
     pub preview: Entity<Preview>,
 
     /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
@@ -233,11 +239,16 @@ impl Shell {
         self.rebuild(cx);
         self.preview.update(cx, |p, cx| p.configure(&overview.root, open_with, cx));
 
+        // 读不了的任务修好、或移动完成之后，接着看原来那个文件。
+        if let Some(gone) = self.gone.take_if(|gone| overview.files.iter().any(|f| f.id == gone.id)) {
+            self.selected = Some(gone.id);
+        }
         if let Some(id) = &self.selected {
             // 按编号跟着走，改名和移动后仍是同一个文件。
             let file = overview.files.iter().find(|f| &f.id == id).cloned();
             if file.is_none() {
-                self.gone = self.preview.read(cx).file().map(|f| (f.name.clone(), why_gone(&overview, f)));
+                let gone = |f: &FileInfo| Gone { id: f.id.clone(), name: f.name.clone(), why: why_gone(&overview, f) };
+                self.gone = self.preview.read(cx).file().map(gone);
                 self.selected = None;
                 // 正文连同焦点一起消失，快捷键会失灵，所以交还给列表。
                 if !self.nav_focus.is_focused(window) && !self.input.focus_handle(cx).is_focused(window) {
@@ -1135,7 +1146,7 @@ impl Render for Shell {
             let show_list = !narrow || !self.detail_open;
             let show_detail = !narrow || self.detail_open;
             let detail = match &self.gone {
-                Some((name, why)) => {
+                Some(Gone { name, why, .. }) => {
                     let text = format!("“{}”现在看不到了", printable(name));
                     let back = button("back", "返回").mt(px(8.)).on_click(cx.listener(|this, _, window, cx| {
                         this.detail_open = false;
