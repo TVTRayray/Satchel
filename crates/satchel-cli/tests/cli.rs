@@ -666,18 +666,143 @@ fn project_registration() {
     let args = ["project", "register", "--client", "甲方", "--name", "报表"];
     assert_eq!(env.json("wt/报表-修复", &args)["repos"].as_array().unwrap().len(), 1);
     assert_eq!(env.fail("wt/报表-修复", &["project", "register", "--name", "抢占"]).0, 4);
-    // 一个项目多个仓库；普通目录也可以，子目录也能认出。
+    // 一个新项目对应多个仓库，一次写全；普通目录也可以，子目录也能认出。
     fs::create_dir_all(env.dir("plain/sub")).unwrap();
-    env.ok("home", &[&args[..], &["--repo", env.dir("plain").to_str().unwrap()]].concat());
+    fs::create_dir_all(env.dir("plain2")).unwrap();
+    let (plain, plain2) = (env.dir("plain"), env.dir("plain2"));
+    let two = ["--name", "两处", "--repo", plain.to_str().unwrap(), "--repo", plain2.to_str().unwrap()];
+    env.ok("home", &[&["project", "register"], &two[..]].concat());
     env.ok("plain/sub", &["list"]);
-    assert_eq!(env.json("plain/sub", &["status"])["project"]["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(env.json("plain2", &["status"])["project"]["repos"].as_array().unwrap().len(), 2);
     // 没有代码目录的“公共”。
     env.ok("home", &["project", "register", "--client", "甲方", "--name", "公共", "--no-repo"]);
-    assert_eq!(env.json("home", &["project", "list"])["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(env.json("home", &["project", "list"])["projects"].as_array().unwrap().len(), 4);
     // 登记不受开关控制。
     env.permissions("add = false\nview = false\nedit = false\ndelete = false");
     env.ok("home", &["project", "list"]);
     env.ok("home", &["project", "register", "--name", "新项目", "--no-repo"]);
+}
+
+/// 能追加代码目录的话，随便一个目录都能变成别的项目，绕过“跨项目访问”。
+#[test]
+fn registration_cannot_extend_a_project() {
+    let env = Env::new();
+    for dir in ["evil", "bare", "home2"] {
+        fs::create_dir(env.dir(dir)).unwrap();
+    }
+    env.put("other", "机密.md", "乙方的内容".as_bytes());
+    env.ok("home", &["project", "register", "--client", "甲方", "--name", "没有目录", "--no-repo"]);
+    assert!(env.pipe("code", &["add", "-", "--shared", "--name", "共用.md"], b"x").status.success());
+    env.ok("home", &["project", "register", "--client", "乙方", "--name", "公共", "--no-repo"]);
+    let evil = env.dir("evil");
+    let evil = evil.to_str().unwrap();
+    let registered = |client: &str, name: &str| {
+        let file = env.dir("store").join(client).join(name).join(".project.json");
+        (file.clone(), fs::read(file).unwrap())
+    };
+
+    for switches in ["", "cross_project = true"] {
+        env.permissions(switches);
+        for (client, name) in [("乙方", "接口"), ("甲方", "没有目录"), ("甲方", "公共"), ("乙方", "公共")]
+        {
+            let before = env.snapshot("store", &[".tmp"]);
+            let (file, text) = registered(client, name);
+            let args = ["project", "register", "--client", client, "--name", name, "--repo", evil];
+            // 单独写、和已有的写在一起、在那个目录里直接登记，都一样。
+            let other = env.dir("other");
+            let both = [&args[..], &["--repo", other.to_str().unwrap()]].concat();
+            for (cwd, args) in [("home", &args[..]), ("home", &both[..]), ("evil", &args[..6])] {
+                let (code, message) = env.fail(cwd, args);
+                assert_eq!(code, 3, "{args:?}: {message}");
+                assert!(message.contains(file.to_str().unwrap()), "要说明改哪个登记文件：{message}");
+                assert!(!message.contains(other.to_str().unwrap()), "不能透露登记了哪些目录：{message}");
+            }
+            assert_eq!(registered(client, name).1, text);
+            assert!(env.snapshot("store", &[".tmp"]) == before);
+            assert_eq!(env.fail("evil", &["list"]).0, 6);
+            assert_eq!(env.fail("evil", &["add", "/etc/hostname"]).0, 6);
+        }
+    }
+    // 还没有“公共”的客户也一样，也不顺手建出来。
+    let (code, message) = env.fail("evil", &["project", "register", "--client", "丙方", "--name", "公共"]);
+    assert!(code == 3 && message.contains("不对应代码目录"), "{message}");
+    assert!(!env.dir("store/丙方").exists());
+}
+
+#[test]
+fn repeating_a_registration_changes_nothing() {
+    let env = Env::new();
+    fs::create_dir_all(env.dir("plain/sub")).unwrap();
+    let (code, plain) = (env.dir("code"), env.dir("plain"));
+    let args = ["project", "register", "--client", "丙方", "--name", "混合"];
+    env.git("home", &["init", "-q", "../repo2"]);
+    let repo2 = env.dir("repo2");
+    let repos = ["--repo", plain.to_str().unwrap(), "--repo", repo2.to_str().unwrap()];
+    env.ok("home", &[&args[..], &repos].concat());
+    let before = env.snapshot("store", &[".tmp"]);
+    // 原样再来、只写其中一个、换顺序、子目录、不写目录。
+    let swapped = [repos[2], repos[3], repos[0], repos[1]];
+    for again in [&repos[..], &repos[..2], &swapped, &["--no-repo"]] {
+        env.ok("home", &[&args[..], again].concat());
+    }
+    env.ok("plain/sub", &args);
+    env.ok("repo2", &args);
+    env.ok("wt/报表-修复", &["project", "register", "--client", "甲方", "--name", "报表"]);
+    env.ok("code/src/deep", &["project", "register", "--client", "甲方", "--name", "报表"]);
+    assert!(env.snapshot("store", &[".tmp"]) == before);
+    // 看不到的项目，不能借此问出它登记了哪些目录。
+    let out = env.ok("home", &["project", "register", "--client", "甲方", "--name", "报表", "--no-repo"]);
+    assert!(!out.contains(code.to_str().unwrap()), "{out}");
+
+    // 登记文件没了、资料还在：允许重新登记。
+    env.put("code", "a.md", b"x");
+    fs::remove_file(env.dir("store/甲方/报表/.project.json")).unwrap();
+    env.ok("code", &["project", "register", "--client", "甲方", "--name", "报表"]);
+    assert_eq!(names(&env.json("code", &["list"]), "files"), ["a.md"]);
+}
+
+/// 登记时还不是 git 仓库的，不用改登记也能认出后来的 worktree。
+#[test]
+fn a_repository_created_after_registration_is_recognised() {
+    let env = Env::new();
+    fs::create_dir(env.dir("late")).unwrap();
+    let args = ["project", "register", "--client", "丙方", "--name", "后来的"];
+    env.ok("late", &args);
+    let before = env.snapshot("store", &[".tmp"]);
+    env.git("late", &["init", "-q", "-b", "main"]);
+    env.git(
+        "late",
+        &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "i", "--allow-empty"],
+    );
+    env.git("late", &["worktree", "add", "-q", "../wt/后来的"]);
+    fs::create_dir(env.dir("wt/后来的/src")).unwrap();
+    for cwd in ["late", "wt/后来的", "wt/后来的/src"] {
+        assert_eq!(env.json(cwd, &["status"])["project"]["name"], "后来的", "{cwd}");
+        env.ok(cwd, &args);
+    }
+    // 从它的 worktree 也不能登记成别的项目。
+    assert_eq!(env.fail("wt/后来的", &["project", "register", "--name", "抢占"]).0, 4);
+    assert!(env.snapshot("store", &[".tmp"]) == before);
+}
+
+#[test]
+fn racing_registrations_do_not_merge() {
+    let env = Env::new();
+    let dirs: Vec<String> = (0..8).map(|i| format!("race{i}")).collect();
+    dirs.iter().for_each(|d| fs::create_dir(env.dir(d)).unwrap());
+    let done: Vec<bool> = std::thread::scope(|scope| {
+        let env = &env;
+        let run =
+            |dir| scope.spawn(move || env.run(dir, &["project", "register", "--name", "抢着登记"]).status.success());
+        let running: Vec<_> = dirs.iter().map(|d| run(d.as_str())).collect();
+        running.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert_eq!(done.iter().filter(|ok| **ok).count(), 1);
+    let file = fs::read(env.dir("store/个人/抢着登记/.project.json")).unwrap();
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    let winner = &dirs[done.iter().position(|ok| *ok).unwrap()];
+    assert_eq!(file["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(file["repos"][0]["dir"], env.dir(winner).to_str().unwrap());
 }
 
 /// 手工改过登记文件，让代码目录属于“公共”：agent 仍然只能新增。

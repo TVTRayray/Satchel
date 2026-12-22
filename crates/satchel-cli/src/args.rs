@@ -101,7 +101,10 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum ProjectCommand {
-    /// 登记项目；项目已存在时追加代码目录
+    /// 登记新项目；对应多个仓库时要一次写全
+    ///
+    /// 用同样的内容再登记一次不会改动什么。已经登记过的项目不能再加代码目录，“公共”也不能登记代码目录：
+    /// 确实需要时，由用户修改该项目目录里的 .project.json。项目目录还在、登记文件没了的，可以重新登记。
     Register(RegisterArgs),
     /// 列出所有已登记的项目
     List,
@@ -115,7 +118,7 @@ pub struct RegisterArgs {
     /// 项目名称，默认用代码目录的名称
     #[arg(long, value_name = "项目")]
     pub name: Option<String>,
-    /// 代码目录，可写多次；默认是当前目录所在的仓库。git 仓库只需登记一次，worktree 会自动认出
+    /// 代码目录，可写多次，要在第一次登记时写全；默认是当前目录所在的仓库。worktree 会自动认出，不用登记
     #[arg(long, value_name = "目录")]
     pub repo: Vec<PathBuf>,
     /// 没有代码目录，例如存放跨项目资料的“公共”

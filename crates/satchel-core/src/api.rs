@@ -684,7 +684,41 @@ impl Satchel {
         let _lock = self.layout.lock()?;
         let registry = Registry::load(&self.layout)?;
         self.check_readable(&registry, &name)?;
+        if self.caller.agent {
+            if name.name == SHARED_PROJECT && !repos.is_empty() {
+                return Err(self.not_from_here(&name, "“公共”存放跨项目资料，不对应代码目录"));
+            }
+            // 加锁之后才看有没有登记过：两个进程同时登记同一个新项目，后到的也不能变成追加。
+            if let Some(known) = registry.get(&name) {
+                return self.registered_already(&registry, known, registration);
+            }
+        }
         registry.register(&self.layout, &name, repos)
+    }
+
+    /// 同样的内容再登记一次：什么也不改。多出代码目录就是追加，拒绝，否则随便一个目录都能变成别的项目。
+    fn registered_already(&self, registry: &Registry, known: &Project, again: &Registration) -> Result<Project> {
+        let mut project = known.clone();
+        let mut named = Vec::new();
+        for dir in &again.repos {
+            let real = dir.canonicalize().at("打开代码目录", dir)?;
+            if registry.find(&real)?.is_none_or(|p| p.name != known.name) {
+                return Err(self.not_from_here(&known.name, "这个项目已经登记过，不能再加代码目录"));
+            }
+            named.push(RepoRef::from_dir(dir, &self.layout)?);
+        }
+        if !self.can_view(&known.name) {
+            project.repos = named;
+        }
+        Ok(project)
+    }
+
+    fn not_from_here(&self, name: &ProjectName, why: &str) -> Error {
+        Error::Denied(format!(
+            "{why}，没有登记。命令行只能登记新项目；确实要给 {} 加代码目录，请用户修改这个登记文件：{}",
+            printable(&name.to_string()),
+            shown(&Registry::file(&self.layout, name))
+        ))
     }
 
     /// 已有登记但读不出来时不能覆盖。原因里带有路径，只给有权看到的。

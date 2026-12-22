@@ -21,7 +21,8 @@ pub(crate) fn discover(dir: &Path) -> Option<Repo> {
     })
 }
 
-fn common_dir(dot_git: &Path) -> Option<PathBuf> {
+/// `.git` 所指的、各 worktree 共用的 git 目录；不是仓库时没有。
+pub(crate) fn common_dir(dot_git: &Path) -> Option<PathBuf> {
     if dot_git.is_dir() {
         return dot_git.join("HEAD").exists().then(|| dot_git.canonicalize().ok())?;
     }

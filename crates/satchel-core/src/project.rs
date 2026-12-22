@@ -49,7 +49,17 @@ impl RepoRef {
     }
 
     fn same(&self, other: &RepoRef) -> bool {
-        self.dir == other.dir || (self.git_common_dir.is_some() && self.git_common_dir == other.git_common_dir)
+        let git = |common: &PathBuf| self.recorded(common) || self.now_uses(common);
+        self.dir == other.dir || other.git_common_dir.as_ref().is_some_and(git)
+    }
+
+    fn recorded(&self, common: &Path) -> bool {
+        self.git_common_dir.as_deref() == Some(common)
+    }
+
+    /// 登记之后才 `git init`，或用户手工写的登记，记录里没有 git 目录，要到磁盘上看。
+    fn now_uses(&self, common: &Path) -> bool {
+        git::common_dir(&self.dir.join(".git")).as_deref() == Some(common)
     }
 }
 
@@ -84,16 +94,14 @@ impl Registry {
         let mut registry = Registry { projects: Vec::new(), broken: Vec::new() };
         for client in real_dirs(&layout.root)? {
             for name in real_dirs(&layout.root.join(&client))? {
-                let path = layout.root.join(&client).join(&name).join(FILE);
-                match fsx::read_json::<ProjectFile>(&path) {
+                let name = ProjectName { client: client.clone(), name };
+                match fsx::read_json::<ProjectFile>(&Registry::file(layout, &name)) {
                     Ok(None) => {}
-                    Ok(Some(file)) => registry.projects.push(Project {
-                        name: ProjectName { client: client.clone(), name },
-                        repos: file.repos,
-                        registered_at: file.registered_at,
-                    }),
+                    Ok(Some(file)) => {
+                        registry.projects.push(Project { name, repos: file.repos, registered_at: file.registered_at })
+                    }
                     Err(e) => registry.broken.push(BrokenProject {
-                        name: ProjectName { client: client.clone(), name },
+                        name,
                         message: format!("{e}。项目里的资料没有受影响；请用户修好这个文件，或把它移走后重新登记"),
                     }),
                 }
@@ -103,14 +111,20 @@ impl Registry {
         Ok(registry)
     }
 
+    /// 登记文件的位置。
+    pub fn file(layout: &Layout, name: &ProjectName) -> PathBuf {
+        layout.root.join(&name.client).join(&name.name).join(FILE)
+    }
+
     pub fn get(&self, name: &ProjectName) -> Option<&Project> {
         self.projects.iter().find(|p| &p.name == name)
     }
 
     /// 先按 git 仓库认（worktree 可以在任何位置），再按目录包含关系认，取最深的一个。
     pub fn find(&self, dir: &Path) -> Result<Option<&Project>> {
-        if let Some(repo) = git::discover(dir) {
-            let found = self.matching(|r| r.git_common_dir.as_ref() == Some(&repo.common));
+        let repo = git::discover(dir);
+        if let Some(repo) = &repo {
+            let found = self.matching(|r| r.recorded(&repo.common));
             if !found.is_empty() {
                 return only(found, dir).map(Some);
             }
@@ -121,14 +135,16 @@ impl Registry {
                 return only(found, dir).map(Some);
             }
         }
-        Ok(None)
+        // 放在别处的 worktree，记录里又没有它的 git 目录。要逐个去看各项目的代码目录，所以放在最后。
+        let found = repo.map(|repo| self.matching(|r| r.now_uses(&repo.common))).unwrap_or_default();
+        if found.is_empty() { Ok(None) } else { only(found, dir).map(Some) }
     }
 
     fn matching(&self, test: impl Fn(&RepoRef) -> bool) -> Vec<&Project> {
         self.projects.iter().filter(|p| p.repos.iter().any(&test)).collect()
     }
 
-    /// 登记项目；项目已存在时只追加代码目录。调用方要持有锁。
+    /// 登记项目；项目已存在时只追加代码目录。调用方要持有锁，并确认没有读不出来的同名登记。
     pub fn register(&self, layout: &Layout, name: &ProjectName, repos: Vec<RepoRef>) -> Result<Project> {
         check_name("客户", &name.client)?;
         check_name("项目", &name.name)?;
@@ -152,10 +168,6 @@ impl Registry {
                 Some(known) => *known = repo,
                 None => project.repos.push(repo),
             }
-        }
-        // 已有但读不出来的登记不能覆盖。
-        if let Some(broken) = self.broken.iter().find(|b| &b.name == name) {
-            return Err(Error::Corrupt(broken.message.clone()));
         }
         let path = layout.project_dir(name)?.join(FILE);
         fsx::checkpoint("project-dir");

@@ -1308,6 +1308,23 @@ fn broken_trash_and_registration_are_reported() {
     assert_eq!(f.human().overview().unwrap().broken_projects[0].name.to_string(), "甲方/报表");
 }
 
+/// 命令行的限制不影响界面里的人。
+#[test]
+fn people_can_still_extend_a_registration() {
+    let f = Fixture::new();
+    fs::create_dir(f.dir("more")).unwrap();
+    let register = |caller: &Satchel, name: &str| {
+        let repos = vec![f.dir("more")];
+        caller.register(&Registration { client: Some("甲方".into()), name: Some(name.into()), repos })
+    };
+    for name in ["报表", SHARED_PROJECT] {
+        assert_eq!(code(register(&f.agent(), name)), "permission_denied");
+    }
+    assert_eq!(register(&f.human(), "报表").unwrap().repos.len(), 2);
+    let here = f.open(Caller::agent("Claude").unwrap(), Some(&f.dir("more"))).unwrap();
+    assert!(here.list(&Filter::default()).is_ok());
+}
+
 // ---- 看不到的项目 ----
 
 #[test]
