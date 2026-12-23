@@ -6459,6 +6459,7 @@ dependencies = [
  "memchr",
  "notify",
  "satchel-core",
+ "similar",
  "tempfile",
 ]
 

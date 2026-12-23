@@ -1,21 +1,23 @@
-//! 主窗口：顶栏搜索、左侧导航、中间列表、右侧详情、底栏。
+//! 主窗口：顶栏搜索、左侧导航、中间列表、右侧详情、底栏。改动在 `changes.rs`。
 
 use crate::{
     actions::*,
     assets::file_icon,
+    changes::{Changes, Reveal},
     listing::{Finder, Listing, NavItem, Period, Place, Query, nav_items},
-    preview::{Preview, PreviewEvent},
+    preview::Preview,
     store::{Loaded, Problem, Store},
     theme::{self, bold, colors, note},
     trace,
-    widgets::{Probe as _, blank, button, focus_ring, icon, marked, tab, tool},
+    trash::{self, TrashPage},
+    widgets::{Probe as _, blank, button, focus_frame, focus_ring, icon, marked, tab, tool},
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Pixels, Role, ScrollHandle,
-    ScrollStrategy, SharedString, Subscription, Task, Window,
+    AnyElement, App, ClipboardItem, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, Pixels,
+    PlatformInput, Role, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, Window,
     assets::IconName,
     component::{
-        Sizable as _, VirtualListScrollHandle,
+        Sizable as _, VirtualListScrollHandle, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -47,28 +49,32 @@ const MEDIUM: Pixels = px(940.);
 /// 再窄就只显示列表和详情中的一个。
 const NARROW: Pixels = px(680.);
 
-struct Gone {
+pub struct Gone {
     id: String,
     name: String,
     why: String,
 }
 
 pub struct Shell {
-    store: Store,
+    pub store: Store,
     changed: async_channel::Sender<()>,
-    overview: Option<Rc<Overview>>,
+    pub overview: Option<Rc<Overview>>,
     problem: Option<Problem>,
     /// 一时的错误，例如正被占用；会自动再试。
     trouble: Option<String>,
     live: bool,
 
-    listing: Listing,
+    pub listing: Listing,
     finder: Finder,
     input: Entity<InputState>,
-    selected: Option<String>,
+    pub selected: Option<String>,
     /// 刚才还选中、现在已经不在的文件。
-    gone: Option<Gone>,
+    pub gone: Option<Gone>,
     pub preview: Entity<Preview>,
+    pub trash: Entity<TrashPage>,
+    /// 显示回收站，而不是文件列表。
+    pub trash_open: bool,
+    pub changes: Changes,
 
     /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
     once: Vec<Warning>,
@@ -79,10 +85,10 @@ pub struct Shell {
     show_all_notices: bool,
 
     nav: Vec<NavItem>,
-    nav_open: bool,
-    detail_open: bool,
+    pub nav_open: bool,
+    pub detail_open: bool,
     nav_focus: FocusHandle,
-    list_focus: FocusHandle,
+    pub list_focus: FocusHandle,
     nav_scroll: ScrollHandle,
     list_scroll: VirtualListScrollHandle,
     _refresh: Task<()>,
@@ -107,19 +113,20 @@ impl Shell {
         let (changed, incoming) = changes;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名和正文"));
         let preview = cx.new(|cx| Preview::new(store.clone(), window, cx));
+        let trash = cx.new(|_| TrashPage::new(store.clone()));
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true)
+        });
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => this.typed(cx),
                 InputEvent::PressEnter { .. } => this.enter_list(window, cx),
                 _ => {}
             }),
-            cx.subscribe_in(&preview, window, |this, _, event, window, cx| match event {
-                PreviewEvent::Back => {
-                    this.detail_open = false;
-                    window.focus(&this.list_focus, cx);
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(&preview, window, |this, _, event, window, cx| this.preview_event(event, window, cx)),
+            cx.on_focus_lost(window, Self::regain_focus),
+            cx.subscribe_in(&trash, window, |this, _, event, window, cx| this.trash_event(event, window, cx)),
             cx.observe_window_appearance(window, |_, window, cx| theme::follow_system(window, cx)),
             // 切回窗口时补看一眼，网络盘等监视不到的变化也能赶上。
             cx.observe_window_activation(window, |this, window, _| {
@@ -142,6 +149,9 @@ impl Shell {
             selected: None,
             gone: None,
             preview,
+            trash,
+            trash_open: false,
+            changes: Changes::default(),
             once: Vec::new(),
             lasting: Vec::new(),
             seen: Vec::new(),
@@ -238,6 +248,10 @@ impl Shell {
         self.listing.query.place.settle(&overview);
         self.rebuild(cx);
         self.preview.update(cx, |p, cx| p.configure(&overview.root, open_with, cx));
+        if self.trash_open {
+            self.trash.update(cx, |t, cx| t.show(overview.clone(), cx));
+        }
+        self.reveal(&overview, window, cx);
 
         // 读不了的任务修好、或移动完成之后，接着看原来那个文件。
         if let Some(gone) = self.gone.take_if(|gone| overview.files.iter().any(|f| f.id == gone.id)) {
@@ -246,6 +260,12 @@ impl Shell {
         if let Some(id) = &self.selected {
             // 按编号跟着走，改名和移动后仍是同一个文件。
             let file = overview.files.iter().find(|f| &f.id == id).cloned();
+            if file.is_none() && self.preview.read(cx).dirty(cx) {
+                // 没保存的修改还在编辑器里，留着让用户决定。
+                let why = self.preview.read(cx).file().map(|f| why_gone(&overview, f));
+                self.preview.update(cx, |p, cx| p.lost(why.unwrap_or_default(), cx));
+                return self.search_again(cx);
+            }
             if file.is_none() {
                 let gone = |f: &FileInfo| Gone { id: f.id.clone(), name: f.name.clone(), why: why_gone(&overview, f) };
                 self.gone = self.preview.read(cx).file().map(gone);
@@ -257,9 +277,45 @@ impl Shell {
             }
             self.preview.update(cx, |p, cx| p.show(file, window, cx));
         }
+        self.search_again(cx);
+    }
+
+    fn search_again(&mut self, cx: &mut Context<Self>) {
         if self.finder.active() {
             self.request_search(cx);
         }
+    }
+
+    /// 刚存入或改过的文件出现之后转过去。
+    fn reveal(&mut self, overview: &Overview, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reveal) = self.changes.reveal.take() else { return };
+        let Some(file) = overview.files.iter().find(|f| f.id == reveal.id) else {
+            // 这次扫描开始得早，还没看到它。
+            self.changes.reveal = Some(reveal);
+            return;
+        };
+        let Reveal { edit, .. } = reveal;
+        self.trash_open = false;
+        if !self.listing.query.filter().accepts(file) {
+            self.listing.query = Query { place: Place::of(file), ..Query::default() };
+            self.rebuild(cx);
+        }
+        let file = file.clone();
+        self.guard(window, cx, move |this, window, cx| {
+            if let Some(i) = this.listing.position(&file.id) {
+                this.list_scroll.scroll_to_item(i, ScrollStrategy::Top);
+            }
+            this.gone = None;
+            this.selected = Some(file.id.clone());
+            this.preview.update(cx, |p, cx| {
+                p.show(Some(file), window, cx);
+                if edit {
+                    p.start_edit(window, cx);
+                }
+            });
+            this.detail_open |= edit;
+            cx.notify();
+        });
     }
 
     // ---- 提示 ----
@@ -320,12 +376,18 @@ impl Shell {
         self.rebuild(cx);
         if self.finder.active() {
             self.request_search(cx);
-        } else if self.selected.as_ref().is_some_and(|id| self.listing.position(id).is_none()) {
+        } else if self.selected.as_ref().is_some_and(|id| self.listing.position(id).is_none())
+            // 有没保存的修改时留着，不为了换个位置就打断。
+            && !self.preview.read(cx).dirty(cx)
+        {
             self.select(None, window, cx);
         }
     }
 
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.trash_open) {
+            cx.notify();
+        }
         if self.listing.query.place != place {
             self.listing.query.place = place;
             self.requery(window, cx);
@@ -337,22 +399,28 @@ impl Shell {
         self.requery(window, cx);
     }
 
-    fn select(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        self.gone = None;
+    /// 返回 `false` 表示有未保存的修改，正在问用户。
+    fn select(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let picked =
             row.and_then(|i| self.listing.rows.get(i)).map(|r| (r.file.clone(), r.first_match(&self.listing.terms)));
         let (file, term) = picked.unzip();
-        self.selected = file.as_ref().map(|f| f.id.clone());
         if let Some(i) = row {
             self.list_scroll.scroll_to_item(i, ScrollStrategy::Top);
         }
-        self.preview.update(cx, |p, cx| {
-            p.show(file, window, cx);
-            if let Some(term) = term.flatten() {
-                p.find_text(&term, window, cx);
-            }
-        });
-        cx.notify();
+        if file.is_some() && file.as_ref().map(|f| &f.id) == self.selected.as_ref() && self.preview.read(cx).editing() {
+            return true;
+        }
+        self.guard(window, cx, move |this, window, cx| {
+            this.gone = None;
+            this.selected = file.as_ref().map(|f| f.id.clone());
+            this.preview.update(cx, |p, cx| {
+                p.show(file, window, cx);
+                if let Some(term) = term.flatten() {
+                    p.find_text(&term, window, cx);
+                }
+            });
+            cx.notify();
+        })
     }
 
     fn move_selection(&mut self, to: impl FnOnce(usize) -> usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -396,6 +464,7 @@ impl Shell {
     // ---- 搜索 ----
 
     fn typed(&mut self, cx: &mut Context<Self>) {
+        self.trash_open = false;
         let text = self.input.read(cx).value();
         self.finder.terms = text.split_whitespace().map(str::to_owned).collect();
         if self.finder.active() {
@@ -466,17 +535,35 @@ impl Shell {
         });
     }
 
+    /// 有焦点的按钮随内容一起消失后，由列表或正文接住，快捷键才继续有用。
+    fn regain_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let alone = window.viewport_size().width <= NARROW && self.detail_open;
+        if alone && !self.trash_open && self.gone.is_none() && self.problem.is_none() {
+            self.preview.update(cx, |p, cx| p.focus_body(window, cx));
+        } else {
+            window.focus(&self.list_focus, cx);
+        }
+    }
+
     fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.typed(cx);
         window.focus(&self.list_focus, cx);
     }
 
-    /// Esc 依次关闭：目录、查找条、搜索、详情。
+    /// Esc 依次关闭：目录、回收站、查找条、编辑、搜索、详情。
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav_open {
             self.nav_open = false;
+        } else if self.trash_open {
+            self.trash_open = false;
+            window.focus(&self.list_focus, cx);
         } else if self.preview.update(cx, |p, cx| p.close_find(window, cx)) {
+        } else if self.preview.read(cx).editing() {
+            self.guard(window, cx, |this, window, cx| this.preview.update(cx, |p, cx| p.focus_body(window, cx)));
         } else if self.finder.active() {
             self.leave_search(window, cx);
         } else if self.detail_open {
@@ -593,7 +680,7 @@ impl Shell {
         let here = &self.listing.query.place;
         let height = if floating { px(40.) } else { px(28.) };
         let items = self.nav.iter().enumerate().map(|(i, item)| {
-            let on = &item.place == here;
+            let on = &item.place == here && !self.trash_open;
             let place = item.place.clone();
             let client = matches!(item.place, Place::Client(_));
             div()
@@ -652,7 +739,35 @@ impl Shell {
                 this.enter_list(w, cx);
             }))
             .children(items);
-        div().relative().size_full().child(nav).child(focus_ring(&self.nav_focus))
+        let trash = self.overview.as_ref().map_or(0, |o| o.trash.len());
+        let frame = focus_frame(cx);
+        let trash = div()
+            .id("open-trash")
+            .role(Role::Button)
+            .aria_label("回收站")
+            .test_support()
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(frame))
+            .relative()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(40.))
+            .px(px(12.))
+            .border_t_1()
+            .border_r_1()
+            .border_color(c.line)
+            .bg(c.band)
+            .cursor_pointer()
+            .hover(|s| s.bg(c.hover))
+            .when(self.trash_open, |d| d.bg(c.selected).child(marker(cx)))
+            .child(icon(IconName::Trash, cx))
+            .child(div().flex_1().child("回收站"))
+            .child(note(cx).child(trash.to_string()))
+            .on_click(cx.listener(|this, _, window, cx| this.open_trash(window, cx)));
+        let tree = div().relative().flex_1().min_h_0().child(nav).child(focus_ring(&self.nav_focus));
+        div().size_full().flex().flex_col().child(tree).child(trash)
     }
 
     fn list(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -691,7 +806,6 @@ impl Shell {
             .flex_col()
             .overflow_hidden()
             .child(
-                // 标题右侧留给第三批的“新增”。
                 div()
                     .flex()
                     .flex_wrap()
@@ -716,7 +830,13 @@ impl Shell {
                             )
                             .child(note(cx).child(place)),
                     )
-                    .children(widen),
+                    .children(widen)
+                    .child(
+                        button("add", "新增")
+                            .primary()
+                            .tooltip("Ctrl+N")
+                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                    ),
             )
             .child(
                 div()
@@ -833,6 +953,7 @@ impl Shell {
             .on_action(cx.listener(|this, _: &Last, w, cx| this.move_selection(|_| usize::MAX, w, cx)))
             .on_action(cx.listener(|this, _: &Open, w, cx| this.open_detail(w, cx)))
             .on_action(cx.listener(|this, _: &Right, w, cx| this.open_detail(w, cx)))
+            .on_action(cx.listener(|this, _: &Delete, w, cx| this.delete(w, cx)))
             .on_action(cx.listener(|this, _: &Left, w, cx| {
                 if window_is_wide(w) {
                     w.focus(&this.nav_focus, cx);
@@ -913,7 +1034,9 @@ impl Shell {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select(Some(i), window, cx);
+                        if !this.select(Some(i), window, cx) {
+                            return;
+                        }
                         if window.viewport_size().width <= NARROW {
                             this.open_detail(window, cx);
                         } else {
@@ -964,7 +1087,8 @@ impl Shell {
             blank("还没有登记项目", "在代码目录里运行下面的命令，登记后这里会自动出现：", cx)
                 .child(command("satchel project register --client 客户名 --name 项目名", cx))
         } else {
-            blank("这里还没有文件", "用命令行存入后会自动出现：", cx).child(command("satchel add 文件路径", cx))
+            blank("这里还没有文件", "把文件拖进窗口，或点上方“新增”。也可以用命令行存入：", cx)
+                .child(command("satchel add 文件路径", cx))
         };
         let body = body.id("no-rows").when_some(label, |d, label| d.aria_label(label)).test_support();
         div().track_focus(&self.list_focus).flex_1().overflow_y_scrollbar().child(body)
@@ -1067,7 +1191,13 @@ fn lasting_notices(overview: &Overview) -> Vec<Warning> {
         message: format!("回收站条目 {} 读不出来，没有改动它。内容在 {}", t.trash_id, t.directory.display()),
         urgent: false,
     });
-    broken.chain(overview.warnings.iter().cloned()).chain(trash).collect()
+    let old = overview.trash.iter().filter(|t| trash::is_old(t)).count();
+    let old = (old > 0).then(|| Warning {
+        path: String::new(),
+        message: format!("回收站里有 {old} 个文件删除超过 {} 天了，可以打开回收站清理", trash::OLD_DAYS),
+        urgent: false,
+    });
+    broken.chain(overview.warnings.iter().cloned()).chain(trash).chain(old).collect()
 }
 
 /// 正在看的文件不见了的原因。读不了和被删除是两回事。
@@ -1142,6 +1272,13 @@ impl Render for Shell {
             self.obstacle(&problem, cx).into_any_element()
         } else if !ready {
             blank("正在读取存放目录……", "", cx).id("starting").test_support().into_any_element()
+        } else if self.trash_open {
+            div()
+                .size_full()
+                .flex()
+                .when(!medium, |d| d.child(div().w(NAV_WIDTH).h_full().flex_none().child(self.nav(false, cx))))
+                .child(div().track_focus(&self.list_focus).flex_1().min_w_0().h_full().child(self.trash.clone()))
+                .into_any_element()
         } else {
             let show_list = !narrow || !self.detail_open;
             let show_detail = !narrow || self.detail_open;
@@ -1203,18 +1340,51 @@ impl Render for Shell {
                 cx.listener(|this, _: &OpenExternal, _, cx| this.preview.update(cx, |p, cx| p.open_external(cx))),
             )
             .on_action(cx.listener(|this, _: &Refresh, _, _| this.request_refresh()))
+            .on_action(cx.listener(|this, _: &Save, window, cx| this.preview.update(cx, |p, cx| p.save(window, cx))))
+            .on_action(cx.listener(|this, _: &Add, window, cx| this.add(window, cx)))
+            .on_action(cx.listener(|this, _: &PasteFile, window, cx| this.paste(window, cx)))
+            // 刚按过键时，GPUI 不认悬停，拖进来的文件会没有反应；补一次鼠标移动让它切换过来。
+            .on_drag_move(|e: &DragMoveEvent<ExternalPaths>, window, cx| {
+                if window.last_input_was_keyboard() {
+                    let moved = e.event.clone();
+                    window.defer(cx, |window, cx| _ = window.dispatch_event(PlatformInput::MouseMove(moved), cx));
+                }
+            })
+            // 框住整个窗口，看得出松手就会存进来。
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_2().border_color(colors(cx).accent))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_files(paths.paths().to_vec(), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
             .child(self.header(medium, narrow, cx))
             .children(self.notices(cx))
-            .child(div().flex_1().min_h_0().relative().child(main).when(drawer, |d| {
-                d.child(div().id("drawer-backdrop").absolute().inset_0().occlude().on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.nav_open = false;
-                        cx.notify();
-                    },
-                )))
-                .child(div().absolute().top_0().bottom_0().left_0().w(px(270.)).occlude().child(self.nav(true, cx)))
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(main)
+                    // 提示条在抽屉下面，不挡住里面的按钮。
+                    .children(self.toast(cx))
+                    .when(drawer, |d| {
+                        d.child(div().id("drawer-backdrop").absolute().inset_0().occlude().on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.nav_open = false;
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(px(270.))
+                                .occlude()
+                                .child(self.nav(true, cx)),
+                        )
+                    }),
+            )
             .child(self.footer(narrow, cx))
     }
 }

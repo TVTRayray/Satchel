@@ -2,6 +2,7 @@
 
 use crate::{
     csv_data::CsvData,
+    edit::Original,
     kind::{Kind, language},
     picture::Picture,
 };
@@ -9,7 +10,8 @@ use satchel_core::{
     FileInfo, Opened,
     text::{self, Text},
 };
-use std::os::unix::fs::FileExt;
+use similar::TextDiff;
+use std::{os::unix::fs::FileExt, time::Duration};
 
 /// 超过这个大小的文本只读开头和结尾。表格放得下的 CSV 例外，见 [`CSV_LIMIT`]。
 pub const TEXT_LIMIT: u64 = 5 * 1024 * 1024;
@@ -105,6 +107,33 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// 不能在软件里改的原因；能改时为空。只看文件名和大小，内容在 [`load_original`] 里核对。
+pub fn why_readonly(name: &str, size: u64) -> Option<&'static str> {
+    match Kind::of(name) {
+        Kind::Log => Some("日志只能查看"),
+        Kind::Image | Kind::External => Some("这种文件要用外部软件修改"),
+        _ if size > TEXT_LIMIT => Some("超过 5 MB 的文本要用外部软件修改"),
+        _ => None,
+    }
+}
+
+/// 读出全文用来编辑。不能完整、准确地读成文字的一律拒绝，否则保存时会丢内容。
+pub fn load_original(file: &FileInfo, mut opened: Opened) -> Result<Original, String> {
+    if let Some(why) = why_readonly(&file.name, opened.size) {
+        return Err(format!("{why}。"));
+    }
+    let (bytes, revision) = opened.bytes().map_err(|e| e.to_string())?;
+    let bom = bytes.starts_with("\u{feff}".as_bytes());
+    let text = decode(&bytes, None, false).filter(|t| t.encoding == "UTF-8" && !t.lossy);
+    let Some(mut text) = text.map(|t| t.content) else {
+        return Err("只能修改 UTF-8 编码的文本，请用外部软件修改。".into());
+    };
+    if clip_lines(&mut text) > 0 {
+        return Err(format!("有超过 {LINE_LIMIT} 字的行，请用外部软件修改。"));
+    }
+    Ok(Original::new(text, bom, revision))
+}
+
 /// 在后台线程执行。`opened` 已经打开，之后文件被改名或删除也读得完。
 pub fn load(file: &FileInfo, opened: Opened, options: &Options) -> Result<Content, String> {
     if opened.size == 0 {
@@ -134,7 +163,7 @@ fn decode(bytes: &[u8], encoding: Option<&str>, cut: bool) -> Option<Text> {
         Some(label) => text::decode_as(bytes, label)?,
         None => text::decode(bytes, cut)?,
     };
-    if text.content.starts_with('\u{feff}') {
+    if encoding.is_some() && text.content.starts_with('\u{feff}') {
         text.content.remove(0);
     }
     Some(text)
@@ -219,6 +248,53 @@ fn clip_lines(text: &mut String) -> usize {
     }
     *text = out;
     clipped
+}
+
+/// 旧版本与当前内容的差别。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Comparison {
+    /// 统一格式的补丁。
+    /// 差别，以及没有标在里面的变化。
+    Patch(String, Option<&'static str>),
+    /// 没有可显示的差别，或者不能对比，附上说明。
+    Note(&'static str),
+}
+
+/// 在后台线程执行。`old` 和 `new` 是两份内容的字节。
+pub fn compare(old: &[u8], new: &[u8]) -> Comparison {
+    const TOO_LONG: Duration = Duration::from_secs(3);
+    if old == new {
+        return Comparison::Note("与当前内容相同。");
+    }
+    let (Some(old), Some(new)) = (decode(old, None, false), decode(new, None, false)) else {
+        return Comparison::Note("不是文本，不能对比。可以用外部软件打开这一版。");
+    };
+    let clip = |text: Text| {
+        let mut text = text.content;
+        clip_lines(&mut text);
+        text
+    };
+    let (old, new) = (clip(old), clip(new));
+    if old == new {
+        return Comparison::Note("显示出来的文字相同，差别在编码或没显示的部分。");
+    }
+    // 只比文字：换了换行符时，不必把每一行都标成改动。
+    let ends = old.contains("\r\n") != new.contains("\r\n");
+    let plain = |text: String| {
+        let mut text = text.replace("\r\n", "\n");
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text
+    };
+    let (old, new) = (plain(old), plain(new));
+    if old == new {
+        return Comparison::Note("文字相同，只有换行符不同。");
+    }
+    // 差别太多时到点就停，结果仍然正确，只是不够精简。
+    let diff = TextDiff::configure().timeout(TOO_LONG).diff_lines(&old, &new);
+    let patch = diff.unified_diff().context_radius(3).header("a/file", "b/file").to_string();
+    Comparison::Patch(patch, ends.then_some("换行符也变了，下面没有标出。"))
 }
 
 #[cfg(test)]
@@ -357,5 +433,20 @@ mod tests {
         assert_eq!((html.text.as_str(), html.language), ("<script>alert(1)</script>", "html"));
         // 没有扩展名的文本照样能看。
         assert_eq!(text(load_bytes("LICENSE", b"MIT", &auto())).text, "MIT");
+    }
+
+    #[test]
+    fn comparison_marks_only_changed_words() {
+        let patch = |old: &str, new: &str| match compare(old.as_bytes(), new.as_bytes()) {
+            Comparison::Patch(patch, aside) => (patch.lines().skip(3).collect::<Vec<_>>().join("|"), aside.is_some()),
+            Comparison::Note(text) => (text.into(), false),
+        };
+        assert_eq!(patch("a\r\nb\r\n", "a\nc\n"), (" a|-b|+c".into(), true));
+        // 末尾没有换行，不算那一行改过。
+        assert_eq!(patch("a", "a\nb"), (" a|+b".into(), false));
+        assert_eq!(patch("", "a"), ("+a".into(), false));
+        for (old, new) in [("a\r\nb", "a\nb"), ("a", "a\n")] {
+            assert_eq!(patch(old, new).0, "文字相同，只有换行符不同。");
+        }
     }
 }

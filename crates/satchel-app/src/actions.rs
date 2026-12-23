@@ -1,6 +1,6 @@
 //! 快捷键。
 
-use gpui_kit::{App, KeyBinding};
+use gpui_kit::{App, KeyBinding, NoAction};
 
 gpui_kit::actions!(
     satchel,
@@ -12,6 +12,10 @@ gpui_kit::actions!(
         FindPrevious,
         OpenExternal,
         Refresh,
+        Save,
+        Add,
+        PasteFile,
+        Delete,
         Close,
         Up,
         Down,
@@ -36,6 +40,12 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenExternal, app),
         KeyBinding::new("f5", Refresh, app),
         KeyBinding::new("escape", Close, app),
+        KeyBinding::new("ctrl-s", Save, app),
+        KeyBinding::new("ctrl-n", Add, app),
+        // 输入框和编辑器有自己的粘贴，它们在更里层，优先。
+        KeyBinding::new("ctrl-v", PasteFile, app),
+        KeyBinding::new("delete", Delete, Some("FileList")),
+        KeyBinding::new("enter", NoAction, Some(crate::forms::BODY)),
         // 搜索框里按向下键进入结果。
         KeyBinding::new("down", FocusList, Some("SearchBox > Input")),
     ]);

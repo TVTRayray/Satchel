@@ -10,7 +10,21 @@ use crate::kind::Kind;
 
 gpui_kit::assets::icon_assets!(
     Icons,
-    [Bell, Database, FileCode, FileSymlink, FileText, Folder, Image, Menu, RefreshCw, Search, SquareTerminal, Table,]
+    [
+        Bell,
+        Database,
+        FileCode,
+        FileSymlink,
+        FileText,
+        Folder,
+        Image,
+        Menu,
+        RefreshCw,
+        Search,
+        SquareTerminal,
+        Table,
+        Trash,
+    ]
 );
 
 pub struct AppAssets;
@@ -61,9 +75,10 @@ mod tests {
     #[test]
     fn icons_are_bundled_with_thin_strokes() {
         let files = ["a.md", "a.sql", "a.rs", "a.log", "a.csv", "a.png", "a.pdf"].map(file_icon);
-        for icon in [IconName::Bell, IconName::Folder, IconName::Menu, IconName::RefreshCw, IconName::Search]
-            .into_iter()
-            .chain(files)
+        for icon in
+            [IconName::Bell, IconName::Folder, IconName::Menu, IconName::RefreshCw, IconName::Search, IconName::Trash]
+                .into_iter()
+                .chain(files)
         {
             let svg = AppAssets.load(&icon.path()).unwrap().expect("图标在包里");
             assert!(String::from_utf8_lossy(&svg).contains("stroke-width=\"1.5\""));

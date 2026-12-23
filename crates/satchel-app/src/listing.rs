@@ -16,6 +16,20 @@ pub enum Place {
 }
 
 impl Place {
+    /// 这个文件所在的任务。
+    pub fn of(file: &FileInfo) -> Place {
+        match ProjectName::new(&file.client, &file.project) {
+            Ok(project) => Place::Task(project, file.task.clone()),
+            Err(_) => Place::All,
+        }
+    }
+
+    /// 选中了哪个项目、哪个任务。
+    pub fn parts(&self) -> (Option<ProjectName>, Option<String>) {
+        let task = if let Place::Task(_, task) = self { Some(task.clone()) } else { None };
+        (self.project().cloned(), task)
+    }
+
     fn project(&self) -> Option<&ProjectName> {
         match self {
             Place::Project(p) | Place::Task(p, _) => Some(p),

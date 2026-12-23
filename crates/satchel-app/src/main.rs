@@ -2,8 +2,12 @@
 
 mod actions;
 mod assets;
+mod changes;
 mod csv_data;
+mod edit;
 mod find;
+mod forms;
+mod history;
 mod kind;
 mod listing;
 mod load;
@@ -17,6 +21,7 @@ mod table_view;
 mod tests;
 mod theme;
 mod trace;
+mod trash;
 mod widgets;
 
 use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};

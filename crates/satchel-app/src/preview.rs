@@ -1,9 +1,11 @@
-//! 右侧详情：预览、文件内查找、信息和外部打开。
+//! 右侧详情：预览、文件内查找、页内编辑、信息和外部打开。
 
 use crate::{
     actions::*,
     assets::file_icon,
+    edit::Original,
     find,
+    history::{self, History, HistoryEvent},
     kind::{Kind, Opener},
     load::{self, Content, ENCODINGS, Options, SMALL_TEXT, TextDoc},
     memory,
@@ -15,14 +17,15 @@ use crate::{
     widgets::{Probe as _, blank, button, focus_ring, tab, tool},
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EntityId, EventEmitter, FocusHandle, Focusable as _,
-    ImageCacheError, ImageSource, ImgResourceLoader, KeyContext, ListOffset, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, RenderImage, Resource, Role, ScrollEvent, SharedString, SharedUri, Subscription,
-    Task, Window, canvas,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EntityId, EntityInputHandler as _, EventEmitter,
+    FocusHandle, Focusable as _, ImageCacheError, ImageSource, ImgResourceLoader, KeyContext, ListOffset, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderImage, Resource, Role, ScrollEvent, SharedString, SharedUri,
+    Subscription, Task, Window, canvas,
     component::{
-        Icon, Sizable as _, Theme,
+        Disableable as _, Icon, Sizable as _, Theme,
+        button::ButtonVariants as _,
         highlighter::HighlightTheme,
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState, Paste},
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{DataTable, TableState},
@@ -32,7 +35,7 @@ use gpui_kit::{
     prelude::*,
     px, relative, rems,
 };
-use satchel_core::FileInfo;
+use satchel_core::{Error, FileInfo, Input as Source, NewFile};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -60,6 +63,49 @@ const WRAP_GONE: &str = "内容太大，已关闭自动换行。";
 pub enum PreviewEvent {
     /// 窄窗口里返回列表。
     Back,
+    // 下面三个由主窗口执行：可能要先问未保存的修改，做完还要提示和提供撤销。
+    Relocate,
+    Delete,
+    Revert(u32),
+    /// 不改了，回到预览。
+    Leave,
+    /// 在编辑器里粘贴了没有文字的内容。
+    PasteImage,
+    /// 保存成功，`version` 是修改前的内容留作了第几版。
+    Saved {
+        file: Box<FileInfo>,
+        version: Option<u32>,
+    },
+    /// 放弃了自己的修改，它留作第几版。
+    Stashed(Option<u32>),
+    /// 编辑结束，没有未保存的修改了。
+    EditClosed,
+    /// 没能保存，修改还在编辑器里。
+    EditKept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Preview,
+    Versions,
+    Info,
+}
+
+/// 正在进行的编辑。编辑器本身在 [`View::Text`] 里。
+struct Edit {
+    original: Original,
+    saving: bool,
+    clash: Option<Clash>,
+    _changes: Subscription,
+}
+
+/// 编辑期间文件出了什么事。这时不能直接保存，要用户选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Clash {
+    /// 内容被改过。
+    Changed,
+    /// 文件不见了，附上原因。
+    Gone(String),
 }
 
 enum View {
@@ -117,10 +163,14 @@ pub struct Preview {
     wrap_asked: bool,
     /// 大文本开着自动换行时的窗口宽度。
     wrapped_at: Option<Pixels>,
-    show_info: bool,
+    tab: Tab,
+    edit: Option<Edit>,
+    history: Option<(Entity<History>, Subscription)>,
     copied: bool,
     view: View,
     encoding: &'static str,
+    /// 有字节没能解码。
+    lossy: bool,
     /// 认不出编码，要让用户能自己选。
     undecided: bool,
     text_len: usize,
@@ -162,10 +212,13 @@ impl Preview {
             wrap_note: None,
             wrap_asked: false,
             wrapped_at: None,
-            show_info: false,
+            tab: Tab::Preview,
+            edit: None,
+            history: None,
             copied: false,
             view: View::Loading,
             encoding: "",
+            lossy: false,
             undecided: false,
             text_len: 0,
             notes: Vec::new(),
@@ -206,6 +259,25 @@ impl Preview {
             (Some(old), Some(new)) => old.revision != new.revision || old.path != new.path || old.name != new.name,
             _ => true,
         };
+        if let (Some(file), Some((history, _)), true) = (&file, &self.history, same) {
+            history.update(cx, |h, cx| h.follow(file, window, cx));
+        }
+        if let (true, Some(new), Some(edit)) = (same, &file, &self.edit) {
+            let differs = new.revision != edit.original.revision;
+            let saving = edit.saving;
+            let renamed = self.file.as_ref().is_some_and(|old| old.name != new.name);
+            let dirty = self.dirty(cx);
+            self.file = file;
+            cx.notify();
+            if saving {
+                // 结果马上回来，由它决定。
+            } else if !dirty && (differs || renamed) {
+                self.start_edit(window, cx);
+            } else if let Some(edit) = &mut self.edit {
+                edit.clash = differs.then_some(Clash::Changed);
+            }
+            return;
+        }
         let hurried = self.file.is_some() && matches!(self.view, View::Loading);
         self.file = file;
         cx.notify();
@@ -224,7 +296,8 @@ impl Preview {
         self.wrapped_at = None;
         self.problem = None;
         self.copied = false;
-        self.show_info = false;
+        self.tab = Tab::Preview;
+        self.history = None;
         if self.file.is_some() {
             self.load_after(if hurried { Duration::from_millis(80) } else { Duration::ZERO }, false, window, cx);
         }
@@ -267,8 +340,8 @@ impl Preview {
     /// 编辑器和表格自己接收焦点，其余的由外层接。
     fn focus_target(&self, cx: &App) -> FocusHandle {
         match &self.view {
-            View::Text(editor) if !self.show_info => editor.focus_handle(cx),
-            View::Table(table) if !self.show_info => table.focus_handle(cx),
+            View::Text(editor) if self.tab == Tab::Preview => editor.focus_handle(cx),
+            View::Table(table) if self.tab == Tab::Preview => table.focus_handle(cx),
             _ => self.body.clone(),
         }
     }
@@ -280,16 +353,271 @@ impl Preview {
         }
     }
 
+    // ---- 编辑 ----
+
+    pub fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// 有没有未保存的修改。没上屏的字也在编辑器的文字里，同样算。
+    pub fn dirty(&self, cx: &App) -> bool {
+        let (Some(edit), View::Text(editor)) = (&self.edit, &self.view) else { return false };
+        let editor = editor.read(cx);
+        editor.text().len() != edit.original.text.len() || editor.value() != edit.original.text
+    }
+
+    /// 现在为什么不能修改；能改时为空。
+    fn readonly_reason(&self, file: &FileInfo) -> Option<&'static str> {
+        load::why_readonly(&file.name, file.size).or(match &self.view {
+            View::Loading | View::Failed(_) => Some("内容还没有读出来"),
+            View::Unavailable(_) if file.size > 0 => Some("不是 UTF-8 编码的文本，要用外部软件修改"),
+            View::Text(_) | View::Markdown(_) | View::Table(_) if self.encoding != "UTF-8" || self.lossy => {
+                Some("不是 UTF-8 编码的文本，要用外部软件修改")
+            }
+            _ => None,
+        })
+    }
+
+    /// 重新读一遍全文再开始，预览里的内容可能不全，也可能已经旧了。
+    pub fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        self.generation += 1;
+        let generation = self.generation;
+        let store = self.store.clone();
+        self._load = cx.spawn_in(window, async move |this, cx| {
+            let work = async move { store.open_file(&file).and_then(|opened| load::load_original(&file, opened)) };
+            let result = cx.background_executor().spawn(work).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(original) => this.edit_text(original, window, cx),
+                    Err(e) => {
+                        this.edit = None;
+                        this.problem = Some(format!("不能在这里修改：{e}"));
+                        this.load(true, window, cx);
+                    }
+                }
+            });
+        });
+    }
+
+    fn edit_text(&mut self, original: Original, window: &mut Window, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.view, View::Loading);
+        let offset = if let View::Text(editor) = &old { Some(editor.read(cx).scroll_offset()) } else { None };
+        self.release(old, window, cx);
+        self.tab = Tab::Preview;
+        self.problem = None;
+        self.wrap_note = None;
+        self.wrapped_at = None;
+        self.notes.clear();
+        (self.encoding, self.lossy, self.undecided) = ("UTF-8", false, false);
+        self.text_len = original.text.len();
+        if self.text_len > SLOW_WRAP {
+            self.wrap = Some(false);
+        }
+        let wrap = self.wraps();
+        let language = self.file.as_ref().map_or("plaintext", |f| crate::kind::language(&f.name));
+        let editor = cx.new(|cx| {
+            // 只用来快速更正：不自动补括号，也不自动调整缩进。
+            let mut state = EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .soft_wrap(wrap)
+                .auto_close(false)
+                .smart_indent(false)
+                .searchable(false)
+                .replaceable(false);
+            state.set_value(original.text.clone(), window, cx);
+            if let Some(offset) = offset {
+                state.set_scroll_offset(offset, cx);
+            }
+            state
+        });
+        let _changes = cx.subscribe(&editor, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                // 查找的计数和高亮跟着文字更新。组件库会把当前这一处退回第一个；
+                // 换一次查找词，它才会从现在看到的位置重新数起。
+                if let (true, View::Text(editor)) = (this.finding, &this.view) {
+                    let query = this.query.read(cx).value().to_string();
+                    editor.update(cx, |e, cx| {
+                        e.set_search_query("", true, cx);
+                        e.set_search_query(query, true, cx);
+                    });
+                }
+                cx.notify();
+            }
+        });
+        self.view = View::Text(editor);
+        self.edit = Some(Edit { original, saving: false, clash: None, _changes });
+        self.focus_body(window, cx);
+        if self.finding {
+            self.search(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// 编辑器里现在的内容，写成文件是什么样；没有改动时里层为空。正在组字时不给，拼音不能写进文件。
+    fn edited_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Option<Vec<u8>>> {
+        let (Some(edit), View::Text(editor)) = (&self.edit, &self.view) else { return None };
+        if edit.saving {
+            return None;
+        }
+        if editor.update(cx, |e, cx| e.marked_text_range(window, cx)).is_some() {
+            self.problem = Some("还有没上屏的字。上屏或取消之后再保存。".into());
+            self.focus_body(window, cx);
+            cx.notify();
+            return None;
+        }
+        Some(edit.original.changed(&editor.read(cx).value()))
+    }
+
+    /// 保存。编辑期间文件被别人改过时不写，等用户选。
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.edit else { return };
+        if edit.clash.is_some() {
+            cx.emit(PreviewEvent::EditKept);
+            return;
+        }
+        let expected = Some(edit.original.revision.clone());
+        self.write(expected, window, cx);
+    }
+
+    /// `expected` 为空表示用户已经知道文件被改过，仍要保留自己的；对方的内容会留作旧版本。
+    fn write(&mut self, expected: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let bytes = match self.edited_bytes(window, cx) {
+            Some(Some(bytes)) => bytes,
+            Some(None) => return self.close_edit(window, cx),
+            None => return cx.emit(PreviewEvent::EditKept),
+        };
+        let Some(file) = &self.file else { return };
+        let target = satchel_core::Target { expected, ..history::target(file) };
+        self.commit(window, cx, move |s| {
+            let changed = s.write(&target, Source::Reader(&mut &bytes[..]))?;
+            Ok((changed.file, changed.saved_version))
+        });
+    }
+
+    /// 文件已经不在了，把编辑器里的内容重新存到原来的位置。
+    fn store_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(changed) = self.edited_bytes(window, cx) else { return };
+        let (Some(file), Some(edit)) = (&self.file, &self.edit) else { return };
+        let bytes = changed.unwrap_or_else(|| edit.original.bytes());
+        let new = NewFile {
+            project: history::target(file).project,
+            task: Some(file.task.clone()),
+            usage: file.usage,
+            name: Some(file.name.clone()),
+            tags: file.tags.clone(),
+            remove_source: false,
+        };
+        self.commit(window, cx, move |s| Ok((s.add(Source::Reader(&mut &bytes[..]), &new)?.file, None)));
+    }
+
+    fn commit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&satchel_core::Satchel) -> satchel_core::Result<(FileInfo, Option<u32>)> + Send + 'static,
+    ) {
+        let (Some(edit), Some(file)) = (&mut self.edit, &self.file) else { return };
+        edit.saving = true;
+        self.problem = None;
+        let (store, id) = (self.store.clone(), file.id.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { store.run(work) }).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                // 保存很慢时，用户可能已经放弃等待、去看别的文件了。
+                let here = this.file.as_ref().is_some_and(|f| f.id == id) && this.edit.is_some();
+                match result {
+                    Ok((file, version)) => {
+                        cx.emit(PreviewEvent::Saved { file: Box::new(file.clone()), version });
+                        if here {
+                            this.file = Some(file);
+                            this.close_edit(window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        if let (true, Some(edit)) = (here, &mut this.edit) {
+                            edit.saving = false;
+                            if matches!(e, Error::Conflict { .. }) {
+                                edit.clash = Some(Clash::Changed);
+                            } else {
+                                this.problem = Some(format!("没有保存：{e}"));
+                            }
+                        }
+                        cx.emit(PreviewEvent::EditKept);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 放弃自己的修改，看文件现在的内容；自己的那份留作旧版本。
+    fn take_theirs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bytes = match self.edited_bytes(window, cx) {
+            Some(Some(bytes)) => bytes,
+            Some(None) => return self.close_edit(window, cx),
+            None => return,
+        };
+        let (Some(edit), Some(file)) = (&mut self.edit, &self.file) else { return };
+        edit.saving = true;
+        let (store, target) = (self.store.clone(), history::target(file));
+        cx.spawn_in(window, async move |this, cx| {
+            let work = async move { store.run(|s| s.stash(&target, Source::Reader(&mut &bytes[..]))) };
+            let result = cx.background_executor().spawn(work).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                match (result, &mut this.edit) {
+                    (Ok(version), _) => {
+                        cx.emit(PreviewEvent::Stashed(version));
+                        this.close_edit(window, cx);
+                    }
+                    (Err(e), Some(edit)) => {
+                        edit.saving = false;
+                        this.problem = Some(format!("你的修改没能留作旧版本，还在编辑器里：{e}"));
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 结束编辑，回到预览。没保存的修改就此丢掉，调用前要问过。
+    pub fn close_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            self.problem = None;
+            self.load(true, window, cx);
+        }
+        cx.emit(PreviewEvent::EditClosed);
+    }
+
+    /// 正在编辑的文件不见了。修改留在编辑器里，由用户决定。
+    pub fn lost(&mut self, why: String, cx: &mut Context<Self>) {
+        if let Some(edit) = &mut self.edit {
+            edit.clash = Some(Clash::Gone(why));
+            cx.notify();
+        }
+    }
+
     // ---- 载入 ----
 
     /// 撤下现在的内容。图片要从显存移除。
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit = None;
         let old = std::mem::replace(&mut self.view, View::Loading);
         self.release(old, window, cx);
         self.found = Found::Nothing;
         self.current = 0;
         self.notes.clear();
         self.encoding = "";
+        self.lossy = false;
         self.undecided = false;
         self.text_len = 0;
         self.drag = None;
@@ -374,6 +702,7 @@ impl Preview {
     fn build(&mut self, content: Content, old: View, keep: bool, window: &mut Window, cx: &mut Context<Self>) -> View {
         self.notes.clear();
         self.encoding = "";
+        self.lossy = false;
         self.undecided = false;
         self.text_len = 0;
         match content {
@@ -435,7 +764,7 @@ impl Preview {
                 View::Markdown(MarkdownView { state, text, searched: None, restore, images, _parsed })
             }
             Content::Table(data) => {
-                self.encoding = data.encoding;
+                (self.encoding, self.lossy) = (data.encoding, data.lossy);
                 self.notes.extend(load::lossy_note(data.lossy, data.encoding));
                 let data = Arc::new(data);
                 match old {
@@ -477,7 +806,7 @@ impl Preview {
     }
 
     fn describe(&mut self, doc: &TextDoc) {
-        self.encoding = doc.encoding;
+        (self.encoding, self.lossy) = (doc.encoding, doc.lossy);
         self.text_len = doc.text.len();
         self.notes = doc.notes();
     }
@@ -488,12 +817,17 @@ impl Preview {
 
     /// 每 MB 要排约 2 秒，太大的内容一点就会卡住几十秒，不提供。
     fn can_wrap(&self) -> bool {
-        self.text_len <= load::TEXT_LIMIT as usize
+        self.text_len <= if self.edit.is_some() { SLOW_WRAP } else { load::TEXT_LIMIT as usize }
     }
 
     fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.wraps();
         self.wrap = Some(on);
+        if let (Some(_), View::Text(editor)) = (&self.edit, &self.view) {
+            // 重新载入会丢掉修改。编辑时只对不会停顿的大小提供这个按钮。
+            editor.clone().update(cx, |e, cx| e.set_soft_wrap(on, window, cx));
+            return cx.notify();
+        }
         self.wrap_asked = on;
         self.wrap_note = None;
         self.wrapped_at = None;
@@ -589,7 +923,8 @@ impl Preview {
     // ---- 查找 ----
 
     fn searchable(&self) -> bool {
-        !self.show_info && matches!(self.view, View::Text(_) | View::Markdown(_) | View::Table(_) | View::Loading)
+        self.tab == Tab::Preview
+            && matches!(self.view, View::Text(_) | View::Markdown(_) | View::Table(_) | View::Loading)
     }
 
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -783,12 +1118,62 @@ impl Preview {
                     .tooltip("Ctrl+O")
                     .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
             )
+            .child(
+                button("relocate", "改名或移动").on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Relocate))),
+            )
+            .child(button("delete", "删除").on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Delete))))
+    }
+
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if let (Tab::Versions, None, Some(file)) = (tab, &self.history, &self.file) {
+            let (store, file) = (self.store.clone(), file.clone());
+            let history = cx.new(|cx| History::new(store, file, window, cx));
+            let events = cx.subscribe(&history, |this, _, event, cx| match event {
+                HistoryEvent::Revert(n) => cx.emit(PreviewEvent::Revert(*n)),
+                HistoryEvent::Open(n) => this.open_version(*n, cx),
+            });
+            self.history = Some((history, events));
+        }
+        cx.notify();
+    }
+
+    fn open_version(&mut self, version: u32, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        let (store, opener) = (self.store.clone(), Opener::of(&file.name, &self.open_with));
+        cx.spawn(async move |this, cx| {
+            let work = async move { store.export(&file, version).and_then(|path| opener.run(&path)) };
+            let result = cx.background_executor().spawn(work).await;
+            _ = this.update(cx, |this, cx| {
+                this.problem = result.err();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub fn history(&self) -> Option<Entity<History>> {
+        self.history.as_ref().map(|(history, _)| history.clone())
     }
 
     fn tabs(&self, file: &FileInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let kind = Kind::of(&file.name);
-        let shown = !self.show_info;
+        let shown = self.tab == Tab::Preview;
         let text = shown && matches!(self.view, View::Text(_));
+        let reading = shown && self.edit.is_none();
+        let editable = !matches!(kind, Kind::Image | Kind::External);
+        let why_not = self.readonly_reason(file);
+        let tabs = [
+            ("tab-preview", "预览", Tab::Preview),
+            ("tab-versions", "版本", Tab::Versions),
+            ("tab-info", "信息", Tab::Info),
+        ];
+        let tabs = tabs.map(|(id, label, which)| {
+            tab(id, label, self.tab == which, cx)
+                .on_click(cx.listener(move |this, _, window, cx| this.set_tab(which, window, cx)))
+                .test_support()
+        });
         // 太大的 Markdown 和 CSV 本来就只能看源码。
         let both_ways = match kind {
             Kind::Markdown => file.size <= SMALL_TEXT as u64,
@@ -804,29 +1189,14 @@ impl Preview {
             .px(px(14.))
             .border_b_1()
             .border_color(colors(cx).line)
-            .child(
-                tab("tab-preview", "预览", shown, cx)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_info = false;
-                        cx.notify();
-                    }))
-                    .test_support(),
-            )
-            .child(
-                tab("tab-info", "信息", !shown, cx)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_info = true;
-                        cx.notify();
-                    }))
-                    .test_support(),
-            )
+            .children(tabs)
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .ml_auto()
                     .gap(px(4.))
-                    .when(shown && (self.undecided || !self.encoding.is_empty()), |d| {
+                    .when(reading && (self.undecided || !self.encoding.is_empty()), |d| {
                         let chosen = self.options.encoding;
                         d.child(
                             tool("encoding", if self.undecided { "选择编码" } else { self.encoding }, None)
@@ -848,7 +1218,7 @@ impl Preview {
                                 }),
                         )
                     })
-                    .when(shown && both_ways && !self.encoding.is_empty(), |d| {
+                    .when(reading && both_ways && !self.encoding.is_empty(), |d| {
                         d.child(
                             tool("source", "源码", Some(self.options.source))
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_source(window, cx))),
@@ -868,8 +1238,100 @@ impl Preview {
                                 }
                             },
                         )))
+                    })
+                    .when(reading && editable, |d| {
+                        d.child(
+                            tool("edit", "编辑", None)
+                                .disabled(why_not.is_some())
+                                .when_some(why_not, |b, why| b.tooltip(why))
+                                .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
+                        )
                     }),
             )
+    }
+
+    /// 编辑器下面的一栏：状态、取消和保存。
+    fn edit_bar(&self, edit: &Edit, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let state = match () {
+            _ if edit.saving => "正在保存……",
+            _ if self.dirty(cx) => "有未保存的修改",
+            _ => "保存时会先留下修改前的版本",
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(c.line)
+            .bg(c.band)
+            .child(note(cx).id("edit-state").role(Role::Status).aria_label(state).test_support().flex_1().child(state))
+            .child(
+                button("edit-cancel", "取消")
+                    .disabled(edit.saving)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Leave))),
+            )
+            .child(
+                button("edit-save", "保存")
+                    .primary()
+                    .tooltip("Ctrl+S")
+                    .disabled(edit.saving || edit.clash.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
+    }
+
+    /// 编辑期间文件被改或不见了：说明情况，给出两条都不丢内容的路。
+    fn clash_bar(&self, edit: &Edit, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let c = colors(cx);
+        let (text, buttons) = match edit.clash.as_ref()? {
+            Clash::Changed => (
+                "你编辑的时候，这个文件被别人改过了。保留你的修改，对方的内容会留作旧版本；载入新内容，你的修改会留作旧版本。".to_owned(),
+                [
+                    button("keep-mine", "保留我的修改")
+                        .on_click(cx.listener(|this, _, window, cx| this.write(None, window, cx))),
+                    button("take-theirs", "载入新内容")
+                        .on_click(cx.listener(|this, _, window, cx| this.take_theirs(window, cx))),
+                ],
+            ),
+            Clash::Gone(why) => (
+                format!("这个文件现在看不到了：{why}你的修改还在下面，可以重新存到原来的位置。"),
+                [
+                    button("store-again", "重新存入")
+                        .on_click(cx.listener(|this, _, window, cx| this.store_again(window, cx))),
+                    button("drop-draft", "放弃修改")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_edit(window, cx))),
+                ],
+            ),
+        };
+        let buttons = buttons.map(|b| b.disabled(edit.saving));
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(c.line)
+                .bg(c.mark)
+                .child(
+                    div()
+                        .id("clash")
+                        .role(Role::Alert)
+                        .aria_label(text.clone())
+                        .test_support()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .child(text),
+                )
+                .children(buttons),
+        )
     }
 
     fn find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -915,7 +1377,11 @@ impl Preview {
         let c = colors(cx);
         let wrapping = self.wrap_note.map(str::to_owned);
         let huge = if let View::Markdown(md) = &self.view { huge_note(&md.images) } else { None };
-        let notes: Vec<String> = self.notes.iter().cloned().chain(wrapping).chain(huge).collect();
+        let mut notes: Vec<String> = self.notes.iter().cloned().chain(wrapping).chain(huge).collect();
+        // 其他标签页里只显示操作出的问题，不显示关于预览的说明。
+        if self.tab != Tab::Preview {
+            notes.clear();
+        }
         if notes.is_empty() && self.problem.is_none() {
             return None;
         }
@@ -943,12 +1409,20 @@ impl Preview {
             View::Loading => blank("正在读取……", "", cx).id("loading").test_support().into_any_element(),
             View::Failed(e) => blank("没能读取这个文件", e.clone(), cx).id("failed").test_support().into_any_element(),
             View::Unavailable(reason) => self.unavailable(file, reason, cx).into_any_element(),
-            View::Text(editor) => Editor::new(editor)
-                .h(relative(1.))
-                .bordered(false)
-                .readonly(true)
-                .aria_label(file.name.clone())
-                .into_any_element(),
+            View::Text(editor) => {
+                let this = cx.entity().downgrade();
+                Editor::new(editor)
+                    .h(relative(1.))
+                    .bordered(false)
+                    .readonly(self.edit.as_ref().is_none_or(|e| e.saving))
+                    .aria_label(file.name.clone())
+                    // 有文字就照常粘贴；没有文字时不能毫无反应，交给主窗口。
+                    .on_paste(move |item, _, cx| {
+                        let textless = item.text().is_none_or(|t| t.is_empty());
+                        textless && this.update(cx, |_, cx| cx.emit(PreviewEvent::PasteImage)).is_ok()
+                    })
+                    .into_any_element()
+            }
             View::Markdown(md) => self.markdown(md, file, cx).into_any_element(),
             View::Table(table) => {
                 DataTable::new(table).accessibility_label(file.name.clone()).bordered(false).small().into_any_element()
@@ -1146,17 +1620,25 @@ impl Preview {
                     .child(note(cx).w(px(64.)).flex_none().child(label))
                     .child(div().flex_1().min_w_0().child(value))
             }))
-            .child(div().flex().pt(px(12.)).child(
-                button("copy-path", if self.copied { "已复制" } else { "复制路径" }).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if let Some(file) = &this.file {
-                            cx.write_to_clipboard(ClipboardItem::new_string(file.path.display().to_string()));
-                            this.copied = true;
-                            cx.notify();
-                        }
-                    },
-                )),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .pt(px(12.))
+                    .child(
+                        button("retag", "修改用途和标签")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Relocate))),
+                    )
+                    .child(button("copy-path", if self.copied { "已复制" } else { "复制路径" }).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(file) = &this.file {
+                                cx.write_to_clipboard(ClipboardItem::new_string(file.path.display().to_string()));
+                                this.copied = true;
+                                cx.notify();
+                            }
+                        },
+                    ))),
+            )
     }
 }
 
@@ -1170,14 +1652,21 @@ impl Render for Preview {
         };
         let mut context = KeyContext::default();
         context.add("PreviewBody");
-        let body =
-            if self.show_info { self.info(&file, cx).into_any_element() } else { self.content(&file, window, cx) };
+        let body = match (self.tab, &self.history) {
+            (Tab::Info, _) => self.info(&file, cx).into_any_element(),
+            (Tab::Versions, Some((history, _))) => history.clone().into_any_element(),
+            _ => self.content(&file, window, cx),
+        };
+        let edit = self.edit.as_ref().filter(|_| self.tab == Tab::Preview);
+        let clash = edit.and_then(|edit| self.clash_bar(edit, cx).map(IntoElement::into_any_element));
+        let edit = edit.map(|edit| self.edit_bar(edit, cx).into_any_element());
         let focus = self.focus_target(cx);
         let own_focus = focus != self.body;
         base.child(self.header(&file, cx))
             .child(self.tabs(&file, cx))
             .when(self.finding && self.searchable(), |d| d.child(self.find_bar(cx)))
-            .children(if self.show_info { None } else { self.strip(cx) })
+            .children(clash)
+            .children(self.strip(cx))
             .child(
                 div()
                     .id("preview-body")
@@ -1185,6 +1674,13 @@ impl Render for Preview {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    // 只读的编辑器会吞掉粘贴，不能毫无反应。
+                    .when(self.edit.is_none(), |d| {
+                        d.capture_action(cx.listener(|_, _: &Paste, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(PreviewEvent::PasteImage);
+                        }))
+                    })
                     .when(!own_focus, |d| {
                         d.key_context(context)
                             .track_focus(&self.body)
@@ -1206,6 +1702,7 @@ impl Render for Preview {
                     .child(body)
                     .child(focus_ring(&focus)),
             )
+            .children(edit)
             .child(trace::first_paint(matches!(self.view, View::Loading)))
             .into_any_element()
     }

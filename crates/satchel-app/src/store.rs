@@ -1,11 +1,12 @@
 //! 在后台线程里调用核心库，并监视存放目录的变化。
 
+use crate::history;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use satchel_core::{Config, Error, FileInfo, Filter, Opened, Overview, Result, Satchel, SearchResult};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
-    os::unix::fs::MetadataExt,
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -68,6 +69,28 @@ impl Store {
 
     pub fn search(&self, terms: &[String], filter: &Filter, limit: usize) -> Result<SearchResult, Problem> {
         Ok((self.open)()?.search(terms, filter, limit)?)
+    }
+
+    /// 做一件事。改动都从这里走，错误原样交回，由界面决定怎么说。
+    pub fn run<T>(&self, work: impl FnOnce(&Satchel) -> Result<T>) -> Result<T> {
+        work(&(self.open)()?)
+    }
+
+    /// 把一个旧版本放到临时目录里给外部软件看。只读，在那里改了也不会影响资料。
+    pub fn export(&self, file: &FileInfo, version: u32) -> Result<PathBuf, String> {
+        let mut old = self.run(|s| s.read(&history::target(file), Some(version))).map_err(|e| e.to_string())?;
+        // 优先用只有本人能进的运行目录，重新登录后会自动清空。
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!("satchel-旧版本-{}-{version}", file.id));
+        let path = dir.join(format!("第{version}版 {}", file.name));
+        let mut write = || {
+            _ = fs::remove_dir_all(&dir);
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let mut out = fs::OpenOptions::new().write(true).create_new(true).mode(0o400).open(&path)?;
+            io::copy(&mut old.handle, &mut out)
+        };
+        write().map_err(|e| format!("旧版本取不出来：{e}"))?;
+        Ok(path)
     }
 
     pub fn open_file(&self, file: &FileInfo) -> Result<Opened, String> {
