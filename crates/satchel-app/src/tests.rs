@@ -817,7 +817,9 @@ impl Ui {
 
     fn drop_files(&self, cx: &mut TestAppContext, paths: &[PathBuf]) {
         let paths = ExternalPaths(paths.iter().cloned().collect());
-        let position = Point { x: px(300.), y: px(400.) };
+        // 宽窄窗口里都落在表单上。
+        let x = self.act(cx, |w, _| w.viewport_size().width * 0.5);
+        let position = Point { x, y: px(200.) };
         // 真实的拖放是先后几个事件。
         for event in [FileDropEvent::Entered { position, paths }, FileDropEvent::Submit { position }] {
             self.act(cx, |w, cx| _ = w.dispatch_event(PlatformInput::FileDrop(event), cx));
@@ -1065,7 +1067,9 @@ async fn edits_survive_the_file_being_deleted(cx: &mut TestAppContext) {
     ui.until_says(cx, "已保存").await;
     ui.until(cx, |w, cx| rows(w) == ["a.sql"] && ui.shown(cx).as_deref() == Some("改一")).await;
     assert_eq!(fs::read_to_string(&a.path).unwrap(), "改一");
-    assert_eq!(f.human().trash(&satchel_core::Scope::All).unwrap().entries.len(), 1);
+    // 是从回收站恢复回来再改的，旧内容仍找得回。
+    assert!(f.human().trash(&satchel_core::Scope::All).unwrap().entries.is_empty());
+    assert_eq!(f.versions(&a), ["一"]);
 }
 
 #[gpui_kit::test]
@@ -1448,4 +1452,245 @@ fn exported_versions_are_private_copies() {
         assert!(!path.starts_with(&f.base));
     }
     fs::remove_dir_all(store.export(&a, 1).unwrap().parent().unwrap()).unwrap();
+}
+
+// ---- 操作还没完成时又做了别的。任务的先后是随机的，所以各跑很多轮，结果都必须对。 ----
+
+impl Ui {
+    fn click_file(&self, cx: &mut TestAppContext, name: &str) {
+        self.act(cx, |w, cx| {
+            let i = row(w, name).unwrap();
+            w.click(("row", i), cx);
+        });
+    }
+
+    fn start_edit(&self, cx: &mut TestAppContext) {
+        self.act(cx, |w, cx| self.shell.read(cx).preview.clone().update(cx, |p, cx| p.start_edit(w, cx)));
+    }
+
+    /// 改 b 的内容，过一阵之后修改还在，也没有突然离开。
+    async fn edits_stay(&self, cx: &mut TestAppContext, name: &str) {
+        self.until(cx, |w, cx| {
+            !w.has_active_dialog(cx) && self.shell.read(cx).preview.read(cx).file().unwrap().name == name
+        })
+        .await;
+        self.start_edit(cx);
+        self.until(cx, |_, cx| self.editing(cx)).await;
+        self.input(cx, "后来的");
+        cx.executor().timer(Duration::from_millis(500)).await;
+        self.act(cx, |_, cx| assert!(self.editing(cx) && self.shown(cx).unwrap().starts_with("后来的")));
+    }
+}
+
+async fn until_closed(cx: &mut TestAppContext) -> bool {
+    for _ in 0..100 {
+        if cx.update(|cx| cx.windows().is_empty()) {
+            return true;
+        }
+        cx.executor().timer(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[gpui_kit::test(iterations = 25)]
+async fn leaving_waits_for_a_save_in_progress(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    f.add("b.sql", "二");
+    let ui = f.window(cx, 1280.);
+    ui.edit(cx, "a.sql").await;
+    ui.input(cx, "改");
+    ui.press(cx, "ctrl-s");
+    ui.click_file(cx, "b.sql");
+    ui.act(cx, |w, cx| assert!(!w.has_active_dialog(cx), "已经在保存，不再问"));
+    ui.edits_stay(cx, "b.sql").await;
+    assert_eq!(fs::read_to_string(&a.path).unwrap(), "改一");
+}
+
+#[gpui_kit::test(iterations = 25)]
+async fn leaving_waits_for_the_draft_to_be_kept(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    f.add("b.sql", "二");
+    let ui = f.window(cx, 1280.);
+    ui.edit(cx, "a.sql").await;
+    ui.input(cx, "改");
+    f.agent().write(&history::target(&a), Input::Reader(&mut "别人的".as_bytes())).unwrap();
+    ui.press(cx, "ctrl-s");
+    ui.click(cx, "take-theirs").await;
+    ui.click_file(cx, "b.sql");
+    ui.edits_stay(cx, "b.sql").await;
+    assert_eq!(f.versions(&a), ["一", "改一"]);
+}
+
+#[gpui_kit::test(iterations = 25)]
+async fn closing_waits_for_a_save_in_progress(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    let ui = f.window(cx, 1280.);
+    ui.edit(cx, "a.sql").await;
+    ui.input(cx, "改");
+    ui.press(cx, "ctrl-s");
+    if !gpui_kit::VisualTestContext::from_window(ui.handle, cx).simulate_close() {
+        assert!(until_closed(cx).await);
+    }
+    assert_eq!(fs::read_to_string(&a.path).unwrap(), "改一");
+}
+
+/// 没存成就留下，之后再保存成功也不会突然关窗。
+#[gpui_kit::test(iterations = 10)]
+async fn a_failed_save_cancels_leaving(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    let ui = f.window(cx, 1280.);
+    ui.edit(cx, "a.sql").await;
+    ui.input(cx, "改");
+    f.agent().write(&history::target(&a), Input::Reader(&mut "别人的".as_bytes())).unwrap();
+    ui.press(cx, "ctrl-s");
+    if ui.act(cx, |_, cx| ui.shell.read(cx).preview.read(cx).saving()) {
+        assert!(!gpui_kit::VisualTestContext::from_window(ui.handle, cx).simulate_close());
+    }
+    ui.click(cx, "keep-mine").await;
+    ui.until_says(cx, "已保存").await;
+    cx.executor().timer(Duration::from_millis(500)).await;
+    ui.act(cx, |_, cx| assert_eq!(ui.shown(cx).as_deref(), Some("改一")));
+}
+
+#[gpui_kit::test(iterations = 25)]
+async fn typing_while_an_untouched_editor_reloads(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    let ui = f.window(cx, 1280.);
+    ui.edit(cx, "a.sql").await;
+    fs::write(&a.path, "外部改的").unwrap();
+    let fresh = f.human().overview().unwrap().files.remove(0);
+    ui.act(cx, |w, cx| ui.shell.read(cx).preview.clone().update(cx, |p, cx| p.show(Some(fresh), w, cx)));
+    ui.input(cx, "我打的");
+    cx.executor().timer(Duration::from_millis(500)).await;
+    ui.act(cx, |w, cx| {
+        let text = ui.shown(cx).unwrap();
+        assert!(text.starts_with("我打的"), "{text}");
+        // 没来得及换成新内容的，要当作冲突。
+        assert_eq!(w.try_find("clash").is_some(), text == "我打的一", "{text}");
+    });
+}
+
+#[gpui_kit::test(iterations = 40)]
+async fn typing_while_the_file_is_being_deleted(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.sql").await;
+    ui.until_shows(cx, "一").await;
+    ui.act(cx, |w, cx| w.click("delete", cx));
+    ui.start_edit(cx);
+    // 一次只推进一个任务，才能停在删除完成之前。
+    for _ in 0..3000 {
+        if ui.act(cx, |w, cx| ui.editing(cx) || label(w, "toast").contains("回收站")) {
+            break;
+        }
+        if !cx.executor().tick() {
+            cx.executor().advance_clock(Duration::from_millis(5));
+        }
+    }
+    if !cx.update(|cx| ui.editing(cx)) {
+        return;
+    }
+    ui.input(cx, "新打的");
+    if ui.act(cx, |_, cx| ui.shown(cx).as_deref() != Some("新打的一")) {
+        return;
+    }
+    ui.until(cx, |w, _| label(w, "clash").contains("看不到了")).await;
+    ui.click(cx, "store-again").await;
+    ui.until_says(cx, "已保存").await;
+    assert_eq!(fs::read_to_string(&a.path).unwrap(), "新打的一");
+}
+
+#[gpui_kit::test]
+async fn versions_are_listed_afresh(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    let write = |text: &str| f.agent().write(&history::target(&a), Input::Reader(&mut text.as_bytes())).unwrap();
+    write("二");
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.sql").await;
+    ui.click(cx, "tab-versions").await;
+    ui.until(cx, |w, _| w.try_find(("version", 1_usize)).is_some()).await;
+    ui.click(cx, "tab-preview").await;
+    ui.click(cx, "edit").await;
+    ui.until(cx, |_, cx| ui.editing(cx)).await;
+    ui.input(cx, "我的");
+    write("别人的");
+    ui.refresh(cx);
+    ui.click(cx, "take-theirs").await;
+    ui.until_says(cx, "你的修改留作第 3 版").await;
+    ui.click(cx, "tab-versions").await;
+    ui.until(cx, |w, _| w.try_find(("version", 3_usize)).is_some()).await;
+}
+
+#[gpui_kit::test]
+async fn a_file_renamed_to_a_log_cannot_be_saved(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    let ui = f.window(cx, 1280.);
+    let rename = |name: &str| {
+        let to = satchel_core::Destination { name: Some(name.into()), ..Default::default() };
+        f.agent().relocate(&history::target(&a), &to).unwrap()
+    };
+    ui.edit(cx, "a.sql").await;
+    ui.input(cx, "改");
+    rename("a.log");
+    ui.refresh(cx);
+    ui.until(cx, |w, _| label(w, "clash").contains("日志只能查看")).await;
+    ui.press(cx, "ctrl-s");
+    cx.executor().timer(Duration::from_millis(300)).await;
+    ui.act(cx, |_, cx| assert_eq!(ui.shown(cx).as_deref(), Some("改一")));
+    assert_eq!(fs::read_to_string(f.disk("交付物/a.log")).unwrap(), "一");
+    rename("b.sql");
+    ui.refresh(cx);
+    ui.until(cx, |w, _| w.try_find("clash").is_none()).await;
+    ui.press(cx, "ctrl-s");
+    ui.until_says(cx, "已保存").await;
+    assert_eq!(fs::read_to_string(f.disk("交付物/b.sql")).unwrap(), "改一");
+}
+
+#[gpui_kit::test]
+async fn storing_again_goes_back_to_the_same_folder(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "一");
+    let deep = f.disk("工作文档/子目录/深.sql");
+    fs::create_dir_all(deep.parent().unwrap()).unwrap();
+    fs::write(&deep, "深").unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.edit(cx, "深.sql").await;
+    ui.input(cx, "改");
+    fs::remove_file(&deep).unwrap();
+    ui.refresh(cx);
+    ui.click(cx, "store-again").await;
+    ui.until_says(cx, "已保存").await;
+    assert_eq!(fs::read_to_string(&deep).unwrap(), "改深");
+}
+
+/// 拖进来的还在检查就点“存入”，不能漏掉。
+#[gpui_kit::test(iterations = 25)]
+async fn files_still_being_checked_are_not_left_out(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "一");
+    let paths = ["一.md", "二.md"].map(|n| f.base.join(n));
+    for path in &paths {
+        fs::write(path, "新").unwrap();
+    }
+    let ui = f.window(cx, 1280.);
+    ui.until(cx, |w, _| row(w, "a.sql").is_some()).await;
+    ui.drop_files(cx, &paths[..1]);
+    ui.until(cx, |w, _| w.try_find(("item-drop", 0_usize)).is_some()).await;
+    ui.drop_files(cx, &paths[1..]);
+    ui.act(cx, |w, cx| w.click("form-ok", cx));
+    cx.executor().timer(Duration::from_millis(500)).await;
+    if ui.act(cx, |w, cx| w.has_active_dialog(cx)) {
+        ui.click(cx, "form-ok").await;
+    }
+    ui.until_no_dialog(cx).await;
+    let stored = f.human().overview().unwrap().files;
+    assert!(["一.md", "二.md"].iter().all(|n| stored.iter().any(|x| &x.name == n)));
 }

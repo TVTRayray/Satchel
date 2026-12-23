@@ -357,6 +357,8 @@ pub struct AddForm {
     remove: bool,
     blank: bool,
     pub busy: bool,
+    /// 有几批拖进来的文件还在检查，这时不能存入，否则会漏掉它们。
+    looking: usize,
     problem: Option<String>,
     focus: FocusHandle,
     _keep: Vec<Subscription>,
@@ -399,6 +401,7 @@ impl AddForm {
             remove: false,
             blank: false,
             busy: false,
+            looking: 0,
             problem: None,
             focus: cx.focus_handle(),
             _keep: Vec::new(),
@@ -448,10 +451,13 @@ impl AddForm {
 
     /// 加入这些文件。大小、在不在 git 仓库里要看磁盘，放到后台。
     pub fn add_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.looking += 1;
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let look = async move { paths.into_iter().map(|p| (inspect(&p), p)).collect::<Vec<_>>() };
             let found = cx.background_executor().spawn(look).await;
             _ = this.update_in(cx, |this, window, cx| {
+                this.looking -= 1;
                 let mut refused = Vec::new();
                 for (seen, path) in found {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -499,7 +505,7 @@ impl AddForm {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.items.is_empty() {
+        if self.busy || self.looking > 0 || self.items.is_empty() {
             return;
         }
         let spot = match self.place.read(cx).read(cx) {
@@ -542,7 +548,10 @@ impl AddForm {
             _ = this.update_in(cx, |this, _, cx| {
                 this.busy = false;
                 let (mut files, mut notes, mut left) = (Vec::new(), Vec::new(), Vec::new());
-                for (mut item, result) in std::mem::take(&mut this.items).into_iter().zip(results) {
+                // 存入期间，选择文件的窗口还可能加进新的，它们不在这次结果里。
+                let mut sent = std::mem::take(&mut this.items);
+                let later = sent.split_off(results.len());
+                for (mut item, result) in sent.into_iter().zip(results) {
                     match result {
                         Ok(added) => {
                             notes.extend(added.source_kept.map(|why| format!("原文件没能删除：{why}")));
@@ -554,6 +563,7 @@ impl AddForm {
                         }
                     }
                 }
+                left.extend(later);
                 this.items = left;
                 if !files.is_empty() && !this.items.is_empty() {
                     this.problem = Some(format!("已存入 {} 个，下面这些没有存入。", files.len()));
@@ -691,7 +701,7 @@ impl Render for AddForm {
                 .child(
                     button("form-ok", label)
                         .primary()
-                        .disabled(empty || self.busy)
+                        .disabled(empty || self.busy || self.looking > 0)
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 ),
         )

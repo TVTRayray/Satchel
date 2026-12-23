@@ -269,6 +269,8 @@ pub struct Versions {
 pub struct TrashEntry {
     /// 恢复时用的回收站编号。
     pub trash_id: String,
+    /// 删除之前的文件编号，恢复后不变。
+    pub file: String,
     pub client: String,
     pub project: String,
     /// `任务/用途/文件名`
@@ -1483,6 +1485,7 @@ fn just_changed(node: &Node) -> Error {
 fn trash_entry(id: &str, record: &TrashRecord, path: &StorePath) -> TrashEntry {
     TrashEntry {
         trash_id: id.to_owned(),
+        file: record.entry.id.clone(),
         client: path.project.client.clone(),
         project: path.project.name.clone(),
         original: path.in_project(),

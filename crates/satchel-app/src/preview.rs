@@ -93,6 +93,8 @@ enum Tab {
 
 /// 正在进行的编辑。编辑器本身在 [`View::Text`] 里。
 struct Edit {
+    /// 每次编辑都不同。保存等操作完成时据此确认还是当初那一次。
+    id: u64,
     original: Original,
     saving: bool,
     clash: Option<Clash>,
@@ -106,6 +108,8 @@ enum Clash {
     Changed,
     /// 文件不见了，附上原因。
     Gone(String),
+    /// 改名以后成了不能在这里修改的类型，附上原因。
+    Locked(&'static str),
 }
 
 enum View {
@@ -179,6 +183,8 @@ pub struct Preview {
     problem: Option<String>,
     /// 换文件、换编码都加一，旧的读取结果据此丢弃。
     generation: u64,
+    /// 编辑过几次，用来给每次编辑编号。
+    edits: u64,
     finding: bool,
     query: Entity<InputState>,
     found: Found,
@@ -224,6 +230,7 @@ impl Preview {
             notes: Vec::new(),
             problem: None,
             generation: 0,
+            edits: 0,
             finding: false,
             query,
             found: Found::Nothing,
@@ -266,6 +273,7 @@ impl Preview {
             let differs = new.revision != edit.original.revision;
             let saving = edit.saving;
             let renamed = self.file.as_ref().is_some_and(|old| old.name != new.name);
+            let locked = load::why_readonly(&new.name, 0).map(Clash::Locked);
             let dirty = self.dirty(cx);
             self.file = file;
             cx.notify();
@@ -274,7 +282,7 @@ impl Preview {
             } else if !dirty && (differs || renamed) {
                 self.start_edit(window, cx);
             } else if let Some(edit) = &mut self.edit {
-                edit.clash = differs.then_some(Clash::Changed);
+                edit.clash = locked.or(differs.then_some(Clash::Changed));
             }
             return;
         }
@@ -359,11 +367,16 @@ impl Preview {
         self.edit.is_some()
     }
 
-    /// 有没有未保存的修改。没上屏的字也在编辑器的文字里，同样算。
+    /// 正在保存，还不知道成不成。这时编辑器是只读的。
+    pub fn saving(&self) -> bool {
+        self.edit.as_ref().is_some_and(|edit| edit.saving)
+    }
+
+    /// 有没有未保存的修改。没上屏的字也在编辑器的文字里，同样算；没保存完的也算。
     pub fn dirty(&self, cx: &App) -> bool {
         let (Some(edit), View::Text(editor)) = (&self.edit, &self.view) else { return false };
         let editor = editor.read(cx);
-        editor.text().len() != edit.original.text.len() || editor.value() != edit.original.text
+        edit.saving || editor.text().len() != edit.original.text.len() || editor.value() != edit.original.text
     }
 
     /// 现在为什么不能修改；能改时为空。
@@ -390,6 +403,16 @@ impl Preview {
             _ = this.update_in(cx, |this, window, cx| {
                 if this.generation != generation {
                     return;
+                }
+                // 重新读的这段时间里用户已经开始改了：不能换掉编辑器，当作被别人改过。
+                if this.dirty(cx) {
+                    if let Some(edit) = &mut this.edit
+                        && edit.clash.is_none()
+                        && result.as_ref().map_or(true, |new| new.revision != edit.original.revision)
+                    {
+                        edit.clash = Some(Clash::Changed);
+                    }
+                    return cx.notify();
                 }
                 match result {
                     Ok(original) => this.edit_text(original, window, cx),
@@ -450,7 +473,8 @@ impl Preview {
             }
         });
         self.view = View::Text(editor);
-        self.edit = Some(Edit { original, saving: false, clash: None, _changes });
+        self.edits += 1;
+        self.edit = Some(Edit { id: self.edits, original, saving: false, clash: None, _changes });
         self.focus_body(window, cx);
         if self.finding {
             self.search(false, cx);
@@ -475,7 +499,10 @@ impl Preview {
 
     /// 保存。编辑期间文件被别人改过时不写，等用户选。
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = &self.edit else { return };
+        let Some(edit) = &self.edit else { return cx.emit(PreviewEvent::EditClosed) };
+        if edit.saving {
+            return;
+        }
         if edit.clash.is_some() {
             cx.emit(PreviewEvent::EditKept);
             return;
@@ -499,7 +526,7 @@ impl Preview {
         });
     }
 
-    /// 文件已经不在了，把编辑器里的内容重新存到原来的位置。
+    /// 文件已经不在了，把编辑器里的内容重新存进去。在回收站里的先恢复，位置和旧版本都不变。
     fn store_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(changed) = self.edited_bytes(window, cx) else { return };
         let (Some(file), Some(edit)) = (&self.file, &self.edit) else { return };
@@ -512,7 +539,16 @@ impl Preview {
             tags: file.tags.clone(),
             remove_source: false,
         };
-        self.commit(window, cx, move |s| Ok((s.add(Source::Reader(&mut &bytes[..]), &new)?.file, None)));
+        let id = file.id.clone();
+        self.commit(window, cx, move |s| {
+            let trash = s.trash(&satchel_core::Scope::All)?.entries;
+            let Some(item) = trash.iter().filter(|t| t.file == id).max_by_key(|t| t.deleted_at) else {
+                return Ok((s.add(Source::Reader(&mut &bytes[..]), &new)?.file, None));
+            };
+            let back = s.restore(&item.trash_id, None)?;
+            let changed = s.write(&history::target(&back), Source::Reader(&mut &bytes[..]))?;
+            Ok((changed.file, changed.saved_version))
+        });
     }
 
     fn commit(
@@ -521,32 +557,28 @@ impl Preview {
         cx: &mut Context<Self>,
         work: impl FnOnce(&satchel_core::Satchel) -> satchel_core::Result<(FileInfo, Option<u32>)> + Send + 'static,
     ) {
-        let (Some(edit), Some(file)) = (&mut self.edit, &self.file) else { return };
+        let Some(edit) = &mut self.edit else { return };
         edit.saving = true;
         self.problem = None;
-        let (store, id) = (self.store.clone(), file.id.clone());
+        let (store, id) = (self.store.clone(), edit.id);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_executor().spawn(async move { store.run(work) }).await;
             _ = this.update_in(cx, |this, window, cx| {
-                // 保存很慢时，用户可能已经放弃等待、去看别的文件了。
-                let here = this.file.as_ref().is_some_and(|f| f.id == id) && this.edit.is_some();
+                // 主窗口会等保存完再离开；万一已经不是那次编辑了，绝不能碰现在的。
+                let Some(edit) = this.edit.as_mut().filter(|edit| edit.id == id) else { return };
+                edit.saving = false;
                 match result {
                     Ok((file, version)) => {
                         cx.emit(PreviewEvent::Saved { file: Box::new(file.clone()), version });
-                        if here {
-                            this.file = Some(file);
-                            this.close_edit(window, cx);
-                        }
+                        this.file = Some(file);
+                        this.close_edit(window, cx);
                     }
                     Err(e) => {
-                        if let (true, Some(edit)) = (here, &mut this.edit) {
-                            edit.saving = false;
-                            if matches!(e, Error::Conflict { .. }) {
-                                edit.clash = Some(Clash::Changed);
-                            } else {
-                                this.problem = Some(format!("没有保存：{e}"));
-                            }
+                        if matches!(e, Error::Conflict { .. }) {
+                            edit.clash = Some(Clash::Changed);
+                        } else {
+                            this.problem = Some(format!("没有保存：{e}"));
                         }
                         cx.emit(PreviewEvent::EditKept);
                     }
@@ -566,21 +598,22 @@ impl Preview {
         };
         let (Some(edit), Some(file)) = (&mut self.edit, &self.file) else { return };
         edit.saving = true;
-        let (store, target) = (self.store.clone(), history::target(file));
+        let (store, target, id) = (self.store.clone(), history::target(file), edit.id);
         cx.spawn_in(window, async move |this, cx| {
             let work = async move { store.run(|s| s.stash(&target, Source::Reader(&mut &bytes[..]))) };
             let result = cx.background_executor().spawn(work).await;
             _ = this.update_in(cx, |this, window, cx| {
-                match (result, &mut this.edit) {
-                    (Ok(version), _) => {
+                let Some(edit) = this.edit.as_mut().filter(|edit| edit.id == id) else { return };
+                edit.saving = false;
+                match result {
+                    Ok(version) => {
                         cx.emit(PreviewEvent::Stashed(version));
                         this.close_edit(window, cx);
                     }
-                    (Err(e), Some(edit)) => {
-                        edit.saving = false;
+                    Err(e) => {
                         this.problem = Some(format!("你的修改没能留作旧版本，还在编辑器里：{e}"));
+                        cx.emit(PreviewEvent::EditKept);
                     }
-                    _ => {}
                 }
                 cx.notify();
             });
@@ -1134,8 +1167,17 @@ impl Preview {
                 HistoryEvent::Open(n) => this.open_version(*n, cx),
             });
             self.history = Some((history, events));
+        } else if tab == Tab::Versions {
+            // 留底和清理都不改文件本身，没有别的信号。
+            self.reload_history(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn reload_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((history, _)) = &self.history {
+            history.update(cx, |h, cx| h.reload(window, cx));
+        }
     }
 
     fn open_version(&mut self, version: u32, cx: &mut Context<Self>) {
@@ -1290,7 +1332,7 @@ impl Preview {
         let (text, buttons) = match edit.clash.as_ref()? {
             Clash::Changed => (
                 "你编辑的时候，这个文件被别人改过了。保留你的修改，对方的内容会留作旧版本；载入新内容，你的修改会留作旧版本。".to_owned(),
-                [
+                vec![
                     button("keep-mine", "保留我的修改")
                         .on_click(cx.listener(|this, _, window, cx| this.write(None, window, cx))),
                     button("take-theirs", "载入新内容")
@@ -1298,16 +1340,20 @@ impl Preview {
                 ],
             ),
             Clash::Gone(why) => (
-                format!("这个文件现在看不到了：{why}你的修改还在下面，可以重新存到原来的位置。"),
-                [
+                format!("这个文件现在看不到了：{why}你的修改还在下面，可以重新存入。"),
+                vec![
                     button("store-again", "重新存入")
                         .on_click(cx.listener(|this, _, window, cx| this.store_again(window, cx))),
                     button("drop-draft", "放弃修改")
                         .on_click(cx.listener(|this, _, window, cx| this.close_edit(window, cx))),
                 ],
             ),
+            Clash::Locked(why) => (
+                format!("这个文件改了名字，{why}，你的修改存不进去。可以先复制出来，或把名字改回去。"),
+                Vec::new(),
+            ),
         };
-        let buttons = buttons.map(|b| b.disabled(edit.saving));
+        let buttons = buttons.into_iter().map(|b| b.disabled(edit.saving)).collect::<Vec<_>>();
         Some(
             div()
                 .flex_none()

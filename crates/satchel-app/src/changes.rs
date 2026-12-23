@@ -157,6 +157,12 @@ impl Shell {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> bool {
+        // 已经在保存了，问“要不要保存”没有意义：存好再走，没存成就留下。
+        if self.preview.read(cx).saving() {
+            self.changes.after_save = Some(Box::new(then));
+            return false;
+        }
+        self.changes.after_save = None;
         if !self.preview.read(cx).dirty(cx) {
             if self.preview.read(cx).editing() {
                 self.preview.update(cx, |p, cx| p.close_edit(window, cx));
@@ -233,7 +239,8 @@ impl Shell {
                         let undo = back_to(file, *n);
                         self.say(format!("已保存，修改前的内容留作第 {n} 版"), Some(undo), window, cx);
                     }
-                    None => self.say("已保存", None, window, cx),
+                    // 没有留下旧版本：文件原来不在，是新存进去的。
+                    None => self.say(format!("已存入 {} / {}", place(file), file.name), None, window, cx),
                 }
                 self.request_refresh();
             }
@@ -301,7 +308,7 @@ impl Shell {
             if !this.preview.read(cx).dirty(cx) {
                 this.changes.reveal = Some(Reveal { id: first.id.clone(), edit: *blank && files.len() == 1 });
             }
-            let place = format!("{} / {} / {}", first.client, first.project, first.task);
+            let place = place(first);
             let what =
                 if files.len() == 1 { format!("“{}”", first.name) } else { format!("{} 个文件", files.len()) };
             if notes.is_empty() {
@@ -360,7 +367,10 @@ impl Shell {
                 cx,
                 move |s| s.delete(&target),
                 move |this, entry, window, cx| {
-                    if this.selected.as_deref() == Some(&file.id) {
+                    if this.selected.as_deref() == Some(&file.id) && this.preview.read(cx).dirty(cx) {
+                        // 删除完成之前又开始改了：修改留着，由用户决定。
+                        this.preview.update(cx, |p, cx| p.lost("你刚把它移入了回收站。".into(), cx));
+                    } else if this.selected.as_deref() == Some(&file.id) {
                         this.selected = None;
                         this.detail_open = false;
                         this.preview.update(cx, |p, cx| p.show(None, window, cx));
@@ -427,7 +437,7 @@ impl Shell {
         let work = move |s: &Satchel| s.restore(&trash_id, wanted.as_deref());
         self.attempt(window, cx, work, move |this, result, window, cx| match result {
             Ok(file) => {
-                let place = format!("{} / {} / {}", file.client, file.project, file.task);
+                let place = place(&file);
                 this.say(format!("“{}”已恢复到 {place}", file.name), None, window, cx);
             }
             Err(Error::Exists(_)) => {
@@ -482,6 +492,7 @@ impl Shell {
                     cx,
                     move |s| s.clean_versions(&plan),
                     |this, (), window, cx| {
+                        this.preview.update(cx, |p, cx| p.reload_history(window, cx));
                         this.say(done, None, window, cx);
                     },
                 );
@@ -490,6 +501,10 @@ impl Shell {
         let clean = Choice::new("ask-clean", label, act).danger();
         Ask::open("清理旧版本？", text, vec![Choice::cancel(), clean], window, cx);
     }
+}
+
+fn place(file: &FileInfo) -> String {
+    format!("{} / {} / {}", file.client, file.project, file.task)
 }
 
 /// 撤销保存或恢复：回到第 `version` 版。之后又被别人改过时不动。

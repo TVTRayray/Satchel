@@ -40,6 +40,8 @@ use std::{
 const SETTLE: Duration = Duration::from_millis(200);
 /// 不能监视目录时，隔多久扫描一次；存放目录不可用时，隔多久重试一次。
 const POLL: Duration = Duration::from_secs(3);
+/// 两次扫描之间最多歇这么久。
+const LONGEST_REST: Duration = Duration::from_secs(10);
 /// 停止输入多久后开始搜索。
 const TYPING: Duration = Duration::from_millis(150);
 
@@ -195,7 +197,8 @@ impl Shell {
                     return;
                 }
                 // 文件不断变化时，扫描最多占四分之一的时间。
-                cx.background_executor().timer(took * 3).await;
+                // 等别人释放锁也算在用时里，所以要有上限，不然等过一次锁就会很久不刷新。
+                cx.background_executor().timer((took * 3).min(LONGEST_REST)).await;
                 if incoming.recv().await.is_err() {
                     return;
                 }
@@ -256,6 +259,11 @@ impl Shell {
         // 读不了的任务修好、或移动完成之后，接着看原来那个文件。
         if let Some(gone) = self.gone.take_if(|gone| overview.files.iter().any(|f| f.id == gone.id)) {
             self.selected = Some(gone.id);
+        }
+        // 有没保存的修改时，选中的总是正在改的那个，否则下面会换掉编辑器。
+        if self.preview.read(cx).dirty(cx) {
+            self.selected = self.preview.read(cx).file().map(|f| f.id.clone());
+            self.gone = None;
         }
         if let Some(id) = &self.selected {
             // 按编号跟着走，改名和移动后仍是同一个文件。
