@@ -9,7 +9,7 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, App, ClipboardEntry, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    PathPromptOptions, Role, SharedString, Subscription, Window,
+    ListAlignment, ListOffset, ListState, PathPromptOptions, Role, SharedString, Subscription, Window,
     component::{
         Disableable as _, WindowExt as _,
         button::ButtonVariants as _,
@@ -18,13 +18,13 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
-    div,
+    div, list,
     prelude::*,
     px,
 };
 use satchel_core::{
     DEFAULT_TASK, Destination, Error, FileInfo, Input as Source, NewFile, Overview, ProjectName, SHARED_PROJECT, Usage,
-    repo_of,
+    printable, repo_of,
 };
 use std::{
     cell::Cell,
@@ -250,6 +250,8 @@ pub struct Where {
     usage: Option<Usage>,
     /// 可以不选用途，由软件按类型决定。
     guess: bool,
+    /// 任务是用户选的，不要替他改成文件夹的名称。
+    task_chosen: bool,
     pub tags: Entity<InputState>,
 }
 
@@ -280,10 +282,18 @@ impl Where {
             project: known.or(only),
             projects: projects.into_iter().collect(),
             overview,
+            task_chosen: preset.task.is_some(),
             task: entry(preset.task.unwrap_or_else(|| DEFAULT_TASK.into()), window, cx),
             usage: preset.usage,
             guess: adding,
             tags: entry(preset.tags.join("，"), window, cx),
+        }
+    }
+
+    /// 加入一个文件夹时，没选过任务就用它的名称。
+    fn suggest_task(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.task_chosen && self.task.read(cx).value().trim() == DEFAULT_TASK {
+            self.task.update(cx, |i, cx| i.set_value(name.to_owned(), window, cx));
         }
     }
 
@@ -367,6 +377,8 @@ struct Item {
     origin: Origin,
     name: Entity<InputState>,
     size: u64,
+    /// 从文件夹加进来的，原来在哪里。存入后不保留这个层级。
+    from: Option<String>,
     /// 为什么只能复制，不能移动。
     stay: Option<String>,
     error: Option<String>,
@@ -383,6 +395,8 @@ pub struct Picture(pub Vec<u8>, pub &'static str);
 pub struct AddForm {
     store: Store,
     items: Vec<Item>,
+    /// 文件很多时的滚动位置和行高。
+    rows: ListState,
     place: Entity<Where>,
     /// 存好后删除原文件。
     remove: bool,
@@ -428,6 +442,7 @@ impl AddForm {
         let mut this = AddForm {
             store,
             items: Vec::new(),
+            rows: ListState::new(0, ListAlignment::Top, px(200.)),
             place: place.clone(),
             remove: false,
             blank: false,
@@ -445,8 +460,11 @@ impl AddForm {
 
     fn submit_on_enter(&self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.subscribe_in(input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit(window, cx);
+            match event {
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                // 改了名称，重名的标记也要跟着变。
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }
         })
     }
@@ -477,28 +495,38 @@ impl AddForm {
     fn add_bytes(&mut self, name: String, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
         let size = bytes.len() as u64;
         let name = entry(name, window, cx);
-        self.push(Item { origin: Origin::Bytes(bytes.into()), name, size, stay: None, error: None }, window, cx);
+        self.push(
+            Item { origin: Origin::Bytes(bytes.into()), name, size, from: None, stay: None, error: None },
+            window,
+            cx,
+        );
     }
 
-    /// 加入这些文件。大小、在不在 git 仓库里要看磁盘，放到后台。
+    /// 加入这些文件，文件夹就加入里面的全部文件。要看磁盘，放到后台。
     pub fn add_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.looking += 1;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let look = async move { paths.into_iter().map(|p| (inspect(&p), p)).collect::<Vec<_>>() };
-            let found = cx.background_executor().spawn(look).await;
+            let look = async move {
+                let folder = match &paths[..] {
+                    [one] if one.is_dir() => one.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                (folder, look_into(paths))
+            };
+            let (folder, (found, refused)) = cx.background_executor().spawn(look).await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.looking -= 1;
-                let mut refused = Vec::new();
-                for (seen, path) in found {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    match seen {
-                        Ok((size, stay)) => {
-                            let name = entry(name, window, cx);
-                            this.push(Item { origin: Origin::File(path), name, size, stay, error: None }, window, cx);
-                        }
-                        Err(why) => refused.push(format!("“{name}”{why}")),
+                if let Some(folder) = folder.filter(|_| !found.is_empty()) {
+                    this.place.update(cx, |place, cx| place.suggest_task(&folder, window, cx));
+                }
+                for Found { path, from, size, stay } in found {
+                    // 文件夹和里面的文件一起拖进来，或拖了两次。
+                    if this.items.iter().any(|item| matches!(&item.origin, Origin::File(p) if *p == path)) {
+                        continue;
                     }
+                    let name = entry(file_name(&path), window, cx);
+                    this.push(Item { origin: Origin::File(path), name, size, from, stay, error: None }, window, cx);
                 }
                 if !refused.is_empty() {
                     this.problem = Some(format!("{}。", refused.join("；")));
@@ -526,6 +554,23 @@ impl AddForm {
         .detach();
     }
 
+    fn choose_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        choose_folder(window, cx, |this, picked, window, cx| match picked {
+            Ok(dir) => this.add_paths(vec![dir], window, cx),
+            Err(_) => {
+                this.problem = Some("选择文件夹的窗口打不开。可以把文件夹拖进来。".into());
+                cx.notify();
+            }
+        });
+    }
+
+    /// 与前面的重名的。它们会存到同一个任务里，后一个会被拒绝。
+    fn repeated(&self, cx: &App) -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        let names = self.items.iter().map(|item| item.name.read(cx).value().trim().to_owned());
+        names.enumerate().filter(|(_, name)| !seen.insert(name.clone())).map(|(i, _)| i).collect()
+    }
+
     /// 不能移动的原因。全部是磁盘上的文件、又都不在 git 仓库里时才能移动。
     fn why_copy_only(&self) -> Option<String> {
         self.items.iter().find_map(|item| item.stay.clone())
@@ -546,6 +591,14 @@ impl AddForm {
                 return cx.notify();
             }
         };
+        let repeated = self.repeated(cx);
+        if let Some(&first) = repeated.first() {
+            let name = self.items[first].name.read(cx).value();
+            let count = repeated.len();
+            self.problem = Some(format!("有 {count} 个文件与前面的重名，例如“{name}”。改名或去掉后再存入。"));
+            self.rows.scroll_to(ListOffset { item_ix: first, offset_in_item: px(0.) });
+            return cx.notify();
+        }
         self.busy = true;
         self.problem = None;
         let remove = self.remove && self.can_remove();
@@ -617,7 +670,7 @@ impl AddForm {
             .border_1()
             .border_color(c.strong_line)
             .bg(c.band)
-            .child("把文件拖到这里，或者：")
+            .child("把文件或文件夹拖到这里，或者：")
             .child(
                 div()
                     .flex()
@@ -627,6 +680,10 @@ impl AddForm {
                         button("choose-files", "选择文件")
                             .track_focus(&self.focus)
                             .on_click(cx.listener(|this, _, window, cx| this.choose_files(window, cx))),
+                    )
+                    .child(
+                        button("choose-folder", "选择文件夹")
+                            .on_click(cx.listener(|this, _, window, cx| this.choose_directory(window, cx))),
                     )
                     .child(button("paste-picture", "粘贴截图").on_click(cx.listener(|this, _, window, cx| {
                         match clipboard_picture(cx) {
@@ -646,36 +703,124 @@ impl AddForm {
             )
     }
 
-    fn list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, i: usize, repeated: bool, cx: &mut Context<Self>) -> Div {
+        let Some(item) = self.items.get(i) else { return div() };
         let danger = colors(cx).danger;
-        let rows = self.items.iter().enumerate().map(|(i, item)| {
-            let row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(text_field(&item.name, ("item-name", i), "文件名", cx)))
-                .child(note(cx).flex_none().child(size(item.size)))
-                .child(button(("item-drop", i), "去掉").disabled(self.busy).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.items.remove(i);
-                        cx.notify();
-                    },
-                )));
-            let error = item.error.clone().map(|e| div().text_color(danger).child(e));
-            div().flex().flex_col().gap(px(2.)).child(row).children(error)
-        });
-        let rows = rows.collect::<Vec<_>>();
-        field("文件名", div().max_h(px(220.)).overflow_y_scrollbar().flex().flex_col().gap(px(8.)).children(rows), cx)
-            .into_any_element()
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(text_field(&item.name, ("item-name", i), "文件名", cx)))
+            .child(note(cx).flex_none().child(size(item.size)))
+            .child(button(("item-drop", i), "去掉").disabled(self.busy).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.items.remove(i);
+                    if this.rows.item_count() > i {
+                        this.rows.splice(i..i + 1, 0);
+                    }
+                    cx.notify();
+                },
+            )));
+        let same = repeated.then(|| "与前面的文件重名，请改名或去掉".to_owned());
+        let error = same.or(item.error.clone());
+        let error =
+            error.map(|e| div().id(("item-error", i)).aria_label(e.clone()).test_support().text_color(danger).child(e));
+        let from = item.from.clone().map(|from| note(cx).truncate().child(from));
+        div().flex().flex_col().gap(px(2.)).pb(px(8.)).child(row).children(from).children(error)
     }
+
+    fn list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (repeated, count) = (self.repeated(cx), self.items.len());
+        let rows = if count <= FEW {
+            let rows = (0..count).map(|i| self.row(i, repeated.contains(&i), cx)).collect::<Vec<_>>();
+            div().max_h(px(220.)).overflow_y_scrollbar().flex().flex_col().children(rows).into_any_element()
+        } else {
+            // 全画出来的话，几百行时每一帧都要一百多毫秒。
+            match self.rows.item_count() {
+                known if known < count => self.rows.splice(known..known, count - known),
+                known if known > count => self.rows.reset(count),
+                _ => {}
+            }
+            let draw = cx.processor(move |this: &mut Self, i: usize, _: &mut Window, cx: &mut Context<Self>| {
+                this.row(i, repeated.contains(&i), cx).into_any_element()
+            });
+            let rows = list(self.rows.clone(), draw).size_full();
+            div().relative().h(px(220.)).child(rows).vertical_scrollbar(&self.rows).into_any_element()
+        };
+        field("文件名", rows, cx).into_any_element()
+    }
+}
+
+/// 超过这么多行，就只画看得见的。
+const FEW: usize = 40;
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// 要加入的一个文件。
+struct Found {
+    path: PathBuf,
+    from: Option<String>,
+    size: u64,
+    stay: Option<String>,
+}
+
+/// 一次最多加入这么多，免得不小心拖进来整个主目录。
+const MOST: usize = 500;
+
+/// 把文件夹换成里面的全部文件。隐藏的（包括 `.git`）和指向文件夹的链接跳过。返回找到的，和加不了的原因。
+fn look_into(paths: Vec<PathBuf>) -> (Vec<Found>, Vec<String>) {
+    let (mut files, mut refused) = (Vec::new(), Vec::new());
+    for path in paths {
+        if !path.is_dir() {
+            files.push((path, None));
+            continue;
+        }
+        let name = file_name(&path);
+        match files_in(&path, MOST.saturating_sub(files.len())) {
+            Ok(inner) if inner.is_empty() => refused.push(format!("“{name}”里没有可以存入的文件")),
+            Ok(inner) => files.extend(inner.into_iter().map(|(path, from)| (path, Some(from)))),
+            Err(why) => refused.push(format!("“{name}”{why}，没有加入")),
+        }
+    }
+    let mut found = Vec::new();
+    for (path, from) in files {
+        match inspect(&path) {
+            Ok((size, stay)) => found.push(Found { path, from, size, stay }),
+            Err(why) => refused.push(format!("“{}”{why}", file_name(&path))),
+        }
+    }
+    (found, refused)
+}
+
+/// 每个文件和它原来的位置。按名称排列，先是本层的文件，再是子文件夹。
+fn files_in(top: &Path, most: usize) -> Result<Vec<(PathBuf, String)>, String> {
+    let base = top.parent().unwrap_or(top);
+    let shown = |path: &Path| path.strip_prefix(base).unwrap_or(path).display().to_string();
+    let mut found = Vec::new();
+    let mut pending = vec![top.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let failed = |e: std::io::Error| format!("里的“{}”读不了：{e}", printable(&shown(&dir)));
+        let mut inner = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(failed)? {
+            inner.push(entry.map_err(failed)?.path());
+        }
+        inner.retain(|p| !file_name(p).starts_with('.'));
+        inner.sort();
+        let (dirs, files): (Vec<_>, Vec<_>) = inner.into_iter().partition(|p| p.is_dir());
+        found.extend(files.into_iter().map(|path| (path.clone(), printable(&shown(&path)))));
+        if found.len() > most {
+            return Err(format!("里的文件太多，一次最多加入 {MOST} 个，请分开添加"));
+        }
+        pending.extend(dirs.into_iter().filter(|d| !d.is_symlink()).rev());
+    }
+    Ok(found)
 }
 
 /// 存入前看一眼：大小，以及为什么不能移动。
 fn inspect(path: &Path) -> Result<(u64, Option<String>), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("读不了：{e}"))?;
-    if meta.is_dir() {
-        return Err("是文件夹，请选里面的文件".into());
-    }
     if !meta.is_file() {
         return Err("不是普通文件".into());
     }

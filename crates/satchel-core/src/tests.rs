@@ -704,7 +704,8 @@ fn interrupted_move_keeps_the_same_file() {
     let old_meta = fs::read(f.disk(".meta.json")).unwrap();
     let to = Destination { task: Some("周报".into()), ..Destination::default() };
     f.agent().relocate(&target("a.md"), &to).unwrap();
-    // 新位置写完，旧位置的 .meta.json 还没更新。
+    // 新位置写完，旧位置的 .meta.json 还没更新，空目录也还在。
+    fs::create_dir_all(f.disk("工作文档")).unwrap();
     fs::write(f.disk(".meta.json"), old_meta).unwrap();
     f.drop_index();
     assert_eq!(f.agent().locate(&target("a.md")).unwrap().id, id);
@@ -717,7 +718,8 @@ fn interrupted_delete_and_restore_settle() {
     let id = f.add("a.md", "一").id;
     let meta = fs::read(f.disk(".meta.json")).unwrap();
     let trashed = f.agent().delete(&target("a.md")).unwrap();
-    // 文件已进回收站，.meta.json 还没更新。
+    // 文件已进回收站，.meta.json 还没更新，空目录也还在。
+    fs::create_dir_all(f.disk("工作文档")).unwrap();
     fs::write(f.disk(".meta.json"), &meta).unwrap();
     f.drop_index();
     assert!(f.names().is_empty());

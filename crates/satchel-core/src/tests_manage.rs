@@ -1,7 +1,11 @@
 //! 项目管理、提交前检查、配置写入和更换存放路径的测试。
 
 use super::*;
-use std::{collections::BTreeMap, process::Command};
+use std::{
+    collections::BTreeMap,
+    process::Command,
+    time::{Duration, SystemTime},
+};
 
 fn name(text: &str) -> ProjectName {
     text.parse().unwrap()
@@ -701,4 +705,62 @@ fn moving_back_does_not_list_the_current_store() {
     f.human().delete_old_root(&f.dir("new")).unwrap();
     assert!(!f.dir("new").exists());
     assert_eq!(f.human().overview().unwrap().files.len(), 2);
+}
+
+// ---- 空任务 ----
+
+#[test]
+fn emptied_tasks_disappear_and_come_back() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    let tasks = || f.human().overview().unwrap().tasks.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
+    assert_eq!(tasks(), ["日报"]);
+    // 移走最后一个文件。
+    let to = Destination { task: Some("归档".into()), ..Destination::default() };
+    f.human().relocate(&target("a.md"), &to).unwrap();
+    assert_eq!(tasks(), ["归档"]);
+    assert!(!f.dir("store/甲方/报表/日报").exists());
+    // 外部删掉的，先放一阵：有的软件保存时先删除再新建。
+    let (dir, path) = (f.dir("store/甲方/报表/归档"), f.dir("store/甲方/报表/归档/工作文档/a.md"));
+    fs::remove_file(&path).unwrap();
+    f.human().overview().unwrap();
+    assert!(path.parent().unwrap().is_dir());
+    f.human().take_alerts().unwrap();
+    let long_ago = SystemTime::now() - Duration::from_secs(120);
+    for d in [path.parent().unwrap(), &dir] {
+        fs::File::open(d).unwrap().set_modified(long_ago).unwrap();
+    }
+    assert!(tasks().is_empty() && !dir.exists());
+    let id = f.human().trash(&Scope::All).unwrap().entries[0].trash_id.clone();
+    f.human().restore(&id, None).unwrap();
+    // 删掉最后一个文件，再恢复到原处。
+    let gone = f.human().delete(&target("a.md")).unwrap();
+    assert!(tasks().is_empty() && !f.dir("store/甲方/报表/归档").exists());
+    assert!(f.human().take_alerts().unwrap().is_empty());
+    f.human().restore(&gone.trash_id, None).unwrap();
+    assert_eq!(tasks(), ["归档"]);
+    assert_eq!(f.human().read(&target("a.md"), None).unwrap().bytes().unwrap().0, "一".as_bytes());
+}
+
+#[test]
+fn tasks_with_anything_else_are_left_alone() {
+    let f = Fixture::new();
+    let project = f.dir("store/甲方/报表");
+    // 用户自己新建的空目录。
+    fs::create_dir_all(project.join("待办/工作文档")).unwrap();
+    f.human().overview().unwrap();
+    assert!(project.join("待办/工作文档").is_dir());
+    for (task, extra) in [("一", ".隐藏"), ("二", "工作文档/.草稿"), ("三", "自建目录/")] {
+        let new = NewFile { task: Some(task.into()), name: Some("x.md".into()), ..NewFile::default() };
+        let added = f.agent().add(Input::Reader(&mut "x".as_bytes()), &new).unwrap();
+        let extra = project.join(task).join(extra);
+        if extra.to_str().unwrap().ends_with('/') {
+            fs::create_dir(&extra).unwrap();
+        } else {
+            fs::write(&extra, "留着").unwrap();
+        }
+        f.human().delete(&target(&added.file.id)).unwrap();
+        f.human().overview().unwrap();
+        assert!(extra.exists(), "{task}");
+    }
 }

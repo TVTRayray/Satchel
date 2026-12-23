@@ -8,12 +8,14 @@ use crate::{
     fsx::{self, FORMAT, Stat},
     index::{Index, Row},
     layout::{Alert, Entry, Layout, TaskMeta, TrashRecord, keeps_versions},
-    names::StorePath,
+    names::{StorePath, Usage},
 };
 use jiff::Timestamp;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs, io,
+    path::Path,
+    time::Duration,
 };
 
 /// 不经 Satchel 的改动记在这个名下。
@@ -450,7 +452,57 @@ pub(crate) fn reconcile(layout: &Layout, index: &Index) -> Result<Snapshot> {
     for item in trash.iter().filter(|t| !t.present && alive.contains(&t.record.entry.id)) {
         layout.remove_trash_dir(&item.id);
     }
+    drop_empty_tasks(layout, &mut snap);
     Ok(snap)
+}
+
+/// 空了这么久的任务才在扫描时去掉。有的软件保存时先删除再新建，这中间删了目录，它就写不进去了。
+const EMPTY_FOR: Duration = Duration::from_secs(60);
+
+fn drop_empty_tasks(layout: &Layout, snap: &mut Snapshot) {
+    let used: HashSet<String> = snap.nodes.values().map(|n| n.path.task_key()).collect();
+    let empty: Vec<String> = snap.tasks.iter().filter(|t| !used.contains(*t)).cloned().collect();
+    for task in empty {
+        drop_empty_task(layout, snap, &task, EMPTY_FOR);
+    }
+}
+
+/// 文件都移走或删除之后，空任务随之去掉；再存入或恢复时会重新建。
+///
+/// 只动存过文件的（有 `.meta.json`），用户自己新建的空目录留着；里面还有任何别的东西也不动。
+pub(crate) fn drop_empty_task(layout: &Layout, snap: &mut Snapshot, task: &str, quiet: Duration) {
+    // 记录里还有的，或者换到一半、可能还要把内容放回来的，都不动。
+    let busy = || fs::read_dir(layout.swap()).map_or(true, |mut entries| entries.next().is_some());
+    let meta = layout.meta_path(task);
+    let ours = || matches!(fsx::read_json::<TaskMeta>(&meta), Ok(Some(meta)) if meta.files.is_empty());
+    let Some(dir) = meta.parent() else { return };
+    if snap.sealed(task).is_some() || !ours() || busy() || !only_empty_usages(dir, quiet) {
+        return;
+    }
+    // 都只删空目录：这时刚好有文件放进来，就删不掉，正好留着。
+    for usage in Usage::ALL {
+        let _ = fs::remove_dir(dir.join(usage.as_str()));
+    }
+    if only_empty_usages(dir, Duration::ZERO) && fs::remove_file(&meta).is_ok() && fs::remove_dir(dir).is_ok() {
+        snap.tasks.remove(task);
+    }
+}
+
+/// 除了 `.meta.json`，只有空的用途目录，而且这么久没有动过。
+fn only_empty_usages(dir: &Path, quiet: Duration) -> bool {
+    let still = |path: &Path| {
+        let changed = fs::symlink_metadata(path).and_then(|m| m.modified());
+        quiet.is_zero() || changed.is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= quiet))
+    };
+    let empty = |path: &Path| fsx::is_real_dir(path) && fs::read_dir(path).is_ok_and(|mut e| e.next().is_none());
+    let Ok(mut entries) = fs::read_dir(dir) else { return false };
+    still(dir)
+        && entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                let (name, path) = (entry.file_name(), entry.path());
+                name == ".meta.json" || (Usage::ALL.iter().any(|u| name == u.as_str()) && empty(&path) && still(&path))
+            })
+        })
 }
 
 /// 损坏的 `.meta.json` 改名留存，并说清楚有没有丢东西。

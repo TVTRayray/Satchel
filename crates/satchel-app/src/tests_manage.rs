@@ -341,3 +341,122 @@ async fn a_broken_old_root_list_keeps_the_switches(cx: &mut TestAppContext) {
     ui.until_says(cx, "已关闭“查看”").await;
     assert!(!f.config_now().unwrap().permissions.view);
 }
+
+// ---- 加入整个文件夹 ----
+
+fn text_of(ui: &Ui, cx: &mut TestAppContext, id: &'static str) -> String {
+    ui.act(cx, |w, _| w.find(id).value().unwrap_or_default().to_string())
+}
+
+#[gpui_kit::test]
+async fn a_folder_is_added_with_everything_inside(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let dir = f.base.join("月度资料");
+    for (path, text) in [
+        ("说明.md", "一"),
+        ("1月/数据.csv", "a"),
+        ("1月/重名.sql", "1"),
+        ("2月/重名.sql", "2"),
+        (".git/config", "x"),
+        (".隐藏.md", "x"),
+    ] {
+        fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        fs::write(dir.join(path), text).unwrap();
+    }
+    std::os::unix::fs::symlink(&f.base, dir.join("链接")).unwrap();
+    fs::create_dir(f.base.join("空的")).unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.click(cx, "add").await;
+    ui.choose_dir(cx, "choose-folder", &f.base.join("空的")).await;
+    ui.until(cx, |w, _| label(w, "form-problem").contains("“空的”里没有可以存入的文件")).await;
+    ui.choose_dir(cx, "choose-folder", &dir).await;
+    // 先是本层的，再是子文件夹；隐藏的和链接跳过。没选任务时用文件夹的名称。
+    ui.until(cx, |w, _| w.try_find(("item-name", 3_usize)).is_some()).await;
+    ui.act(cx, |w, _| assert!(w.try_find(("item-name", 4_usize)).is_none()));
+    assert_eq!(text_of(&ui, cx, "task"), "月度资料");
+    // 重名的标出来，改好才能存。
+    ui.until(cx, |w, _| w.try_find(("item-error", 3_usize)).is_some()).await;
+    ui.click(cx, "form-ok").await;
+    ui.until(cx, |w, _| label(w, "form-problem").contains("1 个文件与前面的重名")).await;
+    assert!(f.material().is_empty());
+    ui.act(cx, |w, cx| {
+        w.click(("item-name", 3_usize), cx);
+        w.press("ctrl-a", cx);
+        w.input("2月重名.sql", cx);
+    });
+    ui.until(cx, |w, _| w.try_find(("item-error", 3_usize)).is_none()).await;
+    ui.click(cx, "form-ok").await;
+    ui.until_says(cx, "4 个文件").await;
+    let stored = f.material();
+    let names: Vec<&str> = stored.keys().map(String::as_str).collect();
+    assert_eq!(names, ["2月重名.sql", "数据.csv", "说明.md", "重名.sql"]);
+    assert_eq!((&stored["重名.sql"][..], &stored["2月重名.sql"][..]), (&b"1"[..], &b"2"[..]));
+    assert!(f.human().overview().unwrap().files.iter().all(|x| x.task == "月度资料"));
+    assert!(dir.join("1月/重名.sql").exists(), "默认只复制");
+}
+
+#[gpui_kit::test]
+async fn a_dropped_folder_keeps_the_chosen_task_and_has_a_limit(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "一");
+    let (small, large) = (f.base.join("小"), f.base.join("大"));
+    for (dir, n) in [(&small, 2), (&large, 501)] {
+        fs::create_dir(dir).unwrap();
+        for i in 0..n {
+            fs::write(dir.join(format!("{i}.txt")), "x").unwrap();
+        }
+    }
+    let ui = f.window(cx, 1280.);
+    ui.until(cx, |w, _| row(w, "a.sql").is_some()).await;
+    let place = Place::Task("演示客户/报表".parse().unwrap(), "日报".into());
+    ui.act(cx, |w, cx| ui.shell.update(cx, |s, cx| s.go(place, w, cx)));
+    ui.drop_files(cx, &[large]);
+    ui.until(cx, |w, _| label(w, "form-problem").contains("一次最多加入 500 个")).await;
+    ui.drop_files(cx, &[small]);
+    ui.until(cx, |w, _| w.try_find(("item-name", 1_usize)).is_some()).await;
+    assert_eq!(text_of(&ui, cx, "task"), "日报");
+    ui.click(cx, "form-ok").await;
+    ui.until_says(cx, "2 个文件").await;
+    assert_eq!(f.material().len(), 3);
+}
+
+/// 几百个文件时只画看得见的行，全部存入、重名提示和去掉都照常。
+#[gpui_kit::test]
+async fn hundreds_of_files_are_added_at_once(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "一");
+    let dir = f.base.join("许多");
+    fs::create_dir_all(dir.join("子")).unwrap();
+    for i in 100..300 {
+        fs::write(dir.join(format!("{i}.txt")), i.to_string()).unwrap();
+    }
+    fs::write(dir.join("子/250.txt"), "重名").unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.until(cx, |w, _| row(w, "a.sql").is_some()).await;
+    ui.drop_files(cx, &[dir]);
+    ui.until(cx, |w, _| w.try_find(("item-name", 0_usize)).is_some()).await;
+    ui.act(cx, |w, _| assert!(w.try_find(("item-name", 150_usize)).is_none(), "看不见的不画"));
+    ui.click(cx, "form-ok").await;
+    ui.until(cx, |w, _| label(w, "form-problem").contains("例如“250.txt”")).await;
+    // 自动滚到重名的那一行。
+    ui.click_nth(cx, "item-drop", 200).await;
+    ui.click(cx, "form-ok").await;
+    ui.until_says(cx, "200 个文件").await;
+    let stored = f.material();
+    assert_eq!((stored.len(), &stored["250.txt"][..]), (201, &b"250"[..]));
+}
+
+/// 任务清空后从左边消失，正看着它的退回到项目。
+#[gpui_kit::test]
+async fn an_emptied_task_leaves_the_navigation(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "一");
+    let ui = f.window(cx, 1280.);
+    let project: ProjectName = "演示客户/报表".parse().unwrap();
+    let place = Place::Task(project.clone(), "日报".into());
+    ui.act(cx, |w, cx| ui.shell.update(cx, |s, cx| s.go(place, w, cx)));
+    ui.open(cx, "a.sql").await;
+    ui.click(cx, "delete").await;
+    ui.until(cx, |_, cx| ui.shell.read(cx).listing.query.place == Place::Project(project.clone())).await;
+    assert!(f.human().overview().unwrap().tasks.is_empty());
+}

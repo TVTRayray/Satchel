@@ -1124,7 +1124,9 @@ async fn dropped_files_are_stored_in_the_chosen_task(cx: &mut TestAppContext) {
     let mut all = paths.to_vec();
     all.push(out.clone());
     ui.drop_files(cx, &all);
-    ui.until(cx, |w, _| label(w, "form-problem").contains("是文件夹")).await;
+    // 文件夹和里面的文件一起拖进来，每个只算一次。
+    ui.until(cx, |w, _| w.try_find(("item-name", 2_usize)).is_some()).await;
+    ui.act(cx, |w, _| assert!(w.try_find(("item-name", 3_usize)).is_none()));
     ui.click(cx, "remove-source").await;
     ui.click(cx, "form-ok").await;
     // 同名的不覆盖，留在表单里等着改名，其余照常存好。

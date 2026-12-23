@@ -25,6 +25,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
 /// 界面操作记在这个名下。
@@ -1283,7 +1284,9 @@ impl Satchel {
         // 从日志改成普通文件后开始留版本，要先补一份基线。
         self.ensure_baseline(&node, path.name(), &from)?;
         self.place_new(&from, &abs, &path)?;
+        let left = node.path.task_key();
         let node = self.commit(&mut session, Some(&node.path), path, node.entry)?;
+        scan::drop_empty_task(&self.layout, &mut session.snap, &left, Duration::ZERO);
         Ok(Changed { file: self.info(&node), changed: true, saved_version: None })
     }
 
@@ -1331,6 +1334,7 @@ impl Satchel {
         session.index.begin()?;
         session.index.remove(&record.path)?;
         session.index.commit()?;
+        scan::drop_empty_task(&self.layout, &mut session.snap, &node.path.task_key(), Duration::ZERO);
         Ok(trash_entry(&id, &record, &node.path))
     }
 
