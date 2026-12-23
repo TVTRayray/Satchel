@@ -1,9 +1,9 @@
 #!/bin/sh
-# satchel-pre-commit 2
+# satchel-pre-commit 3
 # 由 Satchel 安装，只在本机有效。要去掉，请在 Satchel 界面的“项目登记”里操作。
 #
 # 只看这次新增的文件：文档、日志、Office、PDF 拦下，SQL 和图片只提醒。
-# README、LICENSE、AGENTS.md、CLAUDE.md 和 .spec-workflow/ 不管。
+# README、CHANGELOG、LICENSE、AGENTS.md、CLAUDE.md、GEMINI.md 和 .spec-workflow/ 不管。
 
 here=$(cd "$(dirname "$0")" && pwd)
 # 别的工具接管后可能又回头来调用我们，只查一次。
@@ -18,10 +18,10 @@ list=$(
         name = path
         sub(/.*\//, "", name)
         office = name ~ /\.(rtf|pdf|doc|docx|docm|dotx|dotm|xls|xlsx|xlsm|xlsb|xlt|xltx|xltm|ppt|pptx|pptm|pps|ppsx|potx|vsd|vsdx|odt|ods|odp|wps|et|dps)$/
-        # README 后面可以带语言，例如 readme.zh-cn.md；带别的词的是普通文档。
-        if (!office && (name ~ /^readme([._-][a-z][a-z][a-z]?([_-][a-z0-9]+)?)?(\.(md|markdown|rst|adoc|txt))?$/ ||
-            name ~ /^licen[sc]e([._-][a-z0-9.+-]+)?$/ || name == "agents.md" || name == "claude.md")) next
-        if (office || name ~ /\.(md|markdown|rst|adoc)$/ ||
+        # README 和 CHANGELOG 后面可以带语言，例如 readme.zh-cn.md；带别的词的是普通文档。
+        if (!office && (name ~ /^(readme|changelog)([._-][a-z][a-z][a-z]?([_-][a-z0-9]+)?)?(\.(md|markdown|rst|adoc|txt))?$/ ||
+            name ~ /^licen[sc]e([._-][a-z0-9.+-]+)?$/ || name ~ /^(agents|claude|gemini)\.md$/)) next
+        if (office || name ~ /\.(md|markdown|rst|adoc|drawio)$/ ||
             name ~ /\.log(\.([0-9-]+|gz|xz|zst|bz2))*$/) print "B" $0
         else if (name ~ /\.(sql|png|jpg|jpeg|webp|gif|bmp)$/) print "W" $0
     }'

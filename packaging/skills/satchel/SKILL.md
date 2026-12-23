@@ -1,6 +1,6 @@
 ---
 name: satchel
-description: 用 satchel 命令存放和查找工作资料，不把它们留在代码仓库里。要新建或保存需求、设计、分析、报告、交接说明等文档，或者给人执行的 SQL、导出数据、截图、日志、Office/PDF 时使用；要查找、读取、修改以前存过的这类资料时也使用。Use whenever a task produces or needs work documents, reports, notes, ad-hoc SQL, exports, screenshots or logs. 不用于代码、README、AGENTS.md/CLAUDE.md、随代码执行的迁移 SQL、.spec-workflow/ 和仓库里已有的文件。
+description: 用 satchel 命令存放和查找工作资料，不把它们留在代码仓库里。要新建或保存需求、设计、分析、报告、交接说明等文档，或者给人执行的 SQL、导出数据、截图、日志、Office/PDF 时使用；要查找、读取、修改以前存过的这类资料时也使用。Use whenever a task produces or needs work documents, reports, notes, ad-hoc SQL, exports, screenshots or logs. 不用于代码、README、CHANGELOG、AGENTS.md/CLAUDE.md/GEMINI.md、随代码执行的迁移 SQL、.spec-workflow/ 和仓库里已有的文件。
 ---
 
 # Satchel：工作资料存放
@@ -10,7 +10,7 @@ description: 用 satchel 命令存放和查找工作资料，不把它们留在�
 ## 什么存进来，什么留在仓库
 
 - **存进来：** 你新写的设计、分析、报告、交接说明；给人执行的 SQL、报表、交付文档；用户给的需求表、截图、导出数据；和问题有关的日志、临时文件。
-- **留在仓库：** 代码、README、LICENSE、`AGENTS.md`/`CLAUDE.md`、程序资源、随代码执行的迁移 SQL、`.spec-workflow/`，以及仓库里已有的文件（直接在原处改，不要搬走）。
+- **留在仓库：** 代码、README、CHANGELOG、LICENSE、`AGENTS.md`/`CLAUDE.md`/`GEMINI.md`、程序资源、随代码执行的迁移 SQL、`.spec-workflow/`，以及仓库里已有的文件（直接在原处改，不要搬走）。
 - 用户明确要求放在别处时，按用户说的做。
 
 ## 存入

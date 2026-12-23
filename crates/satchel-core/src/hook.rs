@@ -18,6 +18,8 @@ use std::{
 const SCRIPT: &str = include_str!("pre-commit.sh");
 /// 我们的脚本第二行都以它开头，后面是版本号。
 const MARK: &str = "# satchel-pre-commit ";
+/// 以前装出去过的脚本的 BLAKE3。改 `pre-commit.sh` 时把上一版加进来，升级时就知道它没被人改过。
+const RELEASED: [&str; 1] = ["073609352f2d0fa212dac41aa7f2f0f3ea71a3c04e0a667f3021fc157bd4c259"];
 const NAME: &str = "pre-commit";
 /// 原来就有的检查改成这个名字，由我们的脚本接着运行。
 const NEXT: &str = "pre-commit.before-satchel";
@@ -108,9 +110,9 @@ pub(crate) fn remove(dir: &Path) -> Result<Option<String>> {
     Ok(note)
 }
 
-/// 与现在的版本不同，可能是别人往里加了自己的检查：改名留着，不直接丢掉。
+/// 哪一版都不是，可能是别人往里加了自己的检查：改名留着，不直接丢掉。
 fn keep_changed(path: &Path, text: &str) -> Result<Option<String>> {
-    if text == SCRIPT {
+    if text == SCRIPT || RELEASED.contains(&blake3::hash(text.as_bytes()).to_hex().as_str()) {
         return Ok(None);
     }
     let kept = path.with_file_name(format!("{NAME}.changed-{}", fsx::new_id()));

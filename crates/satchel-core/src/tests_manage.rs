@@ -224,6 +224,8 @@ fn hook_blocks_new_documents_only() {
         "LICENSE-评审.docx",
         "模板.xltx",
         "放映.ppsx",
+        "流程.drawio",
+        "CHANGELOG-评审.md",
     ];
     for file in bad {
         let path = dir.join(file);
@@ -245,6 +247,8 @@ fn hook_blocks_new_documents_only() {
         "图.dot",
         "LICENSE.md",
         "LICENSE-MIT",
+        "CHANGELOG.md",
+        "GEMINI.md",
         "AGENTS.md",
         "CLAUDE.md",
         ".spec-workflow/a/b.md",
