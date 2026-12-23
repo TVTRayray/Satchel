@@ -723,7 +723,7 @@ impl Satchel {
             (None, None) => return Err(Error::Invalid("没有代码目录的项目必须写明项目名".into())),
         };
         let name = ProjectName::new(registration.client.as_deref().unwrap_or(DEFAULT_CLIENT), &name)?;
-        let _lock = self.layout.lock()?;
+        let mut lock = self.layout.lock()?;
         let registry = Registry::load(&self.layout)?;
         self.check_readable(&registry, &name)?;
         if self.caller.agent {
@@ -734,8 +734,33 @@ impl Satchel {
             if let Some(known) = registry.get(&name) {
                 return self.registered_already(&registry, known, registration);
             }
+            // 刚被外部删掉的项目，扫描之后资料才会出现在回收站里。
+            lock = self.begin_locked(lock)?._lock;
+            if self.has_material(&name)? {
+                return Err(Error::Denied(format!(
+                    "{} 没有登记，但存放目录或回收站里已有它的资料，没有登记。\
+                     这种项目只能由用户本人登记，登记文件是 {}；新项目请换一个名称",
+                    printable(&name.to_string()),
+                    shown(&Registry::file(&self.layout, &name))
+                )));
+            }
         }
+        let _lock = lock;
         registry.register(&self.layout, &name, repos)
+    }
+
+    /// 项目目录里或回收站里有没有东西。登记之后就能读到它们，所以 agent 不能登记这样的项目，
+    /// 否则等于绕过“跨项目访问”。空目录不算：登记做到一半被中断时会留下。
+    fn has_material(&self, name: &ProjectName) -> Result<bool> {
+        let dir = self.layout.root.join(&name.client).join(&name.name);
+        let empty = match fs::read_dir(&dir) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        };
+        let (items, broken) = self.layout.trash()?;
+        Ok(!empty
+            || items.iter().any(|t| &t.path.project == name)
+            || broken.iter().any(|b| b.project.as_ref() == Some(name)))
     }
 
     /// 同样的内容再登记一次：什么也不改。多出代码目录就是追加，拒绝，否则随便一个目录都能变成别的项目。

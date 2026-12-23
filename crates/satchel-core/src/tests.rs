@@ -1719,6 +1719,12 @@ fn people_can_still_extend_a_registration() {
     assert_eq!(register(&f.human(), "报表").unwrap().repos.len(), 2);
     let here = f.open(Caller::agent("Claude").unwrap(), Some(&f.dir("more"))).unwrap();
     assert!(here.list(&Filter::default()).is_ok());
+    // 登记文件丢了、资料还在：只有用户能重新登记。
+    f.add("a.md", "一");
+    fs::remove_file(f.dir("store/甲方/报表/.project.json")).unwrap();
+    assert_eq!(code(register(&f.agent(), "报表")), "permission_denied");
+    register(&f.human(), "报表").unwrap();
+    assert_eq!(here.list(&Filter::default()).unwrap().len(), 1);
 }
 
 // ---- 看不到的项目 ----

@@ -753,12 +753,41 @@ fn repeating_a_registration_changes_nothing() {
     // 看不到的项目，不能借此问出它登记了哪些目录。
     let out = env.ok("home", &["project", "register", "--client", "甲方", "--name", "报表", "--no-repo"]);
     assert!(!out.contains(code.to_str().unwrap()), "{out}");
+}
 
-    // 登记文件没了、资料还在：允许重新登记。
-    env.put("code", "a.md", b"x");
-    fs::remove_file(env.dir("store/甲方/报表/.project.json")).unwrap();
-    env.ok("code", &["project", "register", "--client", "甲方", "--name", "报表"]);
-    assert_eq!(names(&env.json("code", &["list"]), "files"), ["a.md"]);
+/// 存放目录里没登记的项目文件夹：agent 登记了就能读到里面的文件，绕过“跨项目访问”。
+#[test]
+fn unregistered_material_cannot_be_claimed() {
+    let env = Env::new();
+    fs::create_dir(env.dir("evil")).unwrap();
+    let denied = |name: &str| {
+        let before = env.snapshot("store", &[".tmp"]);
+        let (code, message) = env.fail("evil", &["project", "register", "--client", "乙方", "--name", name]);
+        assert!(code == 3 && message.contains(".project.json"), "{name}: {message}");
+        assert!(env.snapshot("store", &[".tmp"]) == before, "{name}");
+        assert_eq!(env.fail("evil", &["list"]).0, 6);
+    };
+    // 用户手工放进来的，和登记文件丢了的。
+    fs::create_dir_all(env.dir("store/乙方/手工/任务/工作文档")).unwrap();
+    fs::write(env.dir("store/乙方/手工/任务/工作文档/机密.md"), "机密").unwrap();
+    env.ok("code", &["list"]);
+    denied("手工");
+    env.put("other", "机密.md", "机密".as_bytes());
+    let registration = env.dir("store/乙方/接口/.project.json");
+    let saved = fs::read(&registration).unwrap();
+    fs::remove_file(&registration).unwrap();
+    denied("接口");
+    // 登记文件放回去就恢复。
+    fs::write(&registration, saved).unwrap();
+    assert_eq!(names(&env.json("other", &["list"]), "files"), ["机密.md"]);
+    // 整个项目目录刚被删掉，资料在回收站里。
+    fs::remove_dir_all(env.dir("store/乙方/接口")).unwrap();
+    let (code, _) = env.fail("evil", &["project", "register", "--client", "乙方", "--name", "接口"]);
+    assert_eq!(code, 3);
+    denied("接口");
+    // 登记做到一半被中断留下的空目录，可以接着登记。
+    fs::create_dir(env.dir("store/乙方/空的")).unwrap();
+    env.ok("evil", &["project", "register", "--client", "乙方", "--name", "空的"]);
 }
 
 /// 登记时还不是 git 仓库的，不用改登记也能认出后来的 worktree。
