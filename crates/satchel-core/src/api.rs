@@ -8,6 +8,7 @@ use crate::{
     git,
     index::Index,
     layout::{Alert, BrokenTrash, Entry, Layout, TaskMeta, TrashItem, TrashRecord, VersionRecord, keeps_versions},
+    manage,
     names::{
         DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, StorePath, Usage, check_name, printable, shown,
     },
@@ -352,9 +353,9 @@ pub struct Reindexed {
 
 pub struct Satchel {
     caller: Caller,
-    config: Config,
-    layout: Layout,
-    index_file: PathBuf,
+    pub(crate) config: Config,
+    pub(crate) layout: Layout,
+    pub(crate) index_file: PathBuf,
     current: Option<Project>,
     registry: Registry,
     /// 最近一次扫描发现的、还没说过的紧急情况，等 [`Satchel::take_alerts`] 取走。
@@ -362,9 +363,9 @@ pub struct Satchel {
 }
 
 /// 持锁期间的一次操作。字段顺序即释放顺序：先关索引，最后放锁。
-struct Session {
-    index: Index,
-    snap: Snapshot,
+pub(crate) struct Session {
+    pub index: Index,
+    pub snap: Snapshot,
     _lock: File,
 }
 
@@ -429,7 +430,7 @@ impl Satchel {
 
     fn switched_off(&self, name: &str, key: &str) -> Error {
         Error::Denied(format!(
-            "“{name}”权限已关闭，命令没有执行。只有用户本人能打开它：{} 里 [permissions] 的 {key}",
+            "“{name}”权限已关闭，命令没有执行。只有用户本人能在 Satchel 界面的“设置”里打开它（{} 里 [permissions] 的 {key}）",
             self.config.path.display()
         ))
     }
@@ -511,14 +512,20 @@ impl Satchel {
 
     // ---- 会话 ----
 
-    fn begin(&self) -> Result<Session> {
+    pub(crate) fn begin(&self) -> Result<Session> {
         let lock = self.layout.lock()?;
         self.begin_locked(lock)
     }
 
     fn begin_locked(&self, lock: File) -> Result<Session> {
         fsx::clean_tmp(&self.layout.tmp());
+        let unfinished = manage::finish_rename(&self.layout).err();
         let mut standing = swap::recover(&self.layout)?;
+        standing.extend(unfinished.map(|e| Warning {
+            path: String::new(),
+            message: format!("有一次项目改名没能收尾，回收站里可能还是旧的项目名，之后会再试：{e}"),
+            urgent: true,
+        }));
         standing.extend(self.layout.check_alert_files());
         let attempt = || {
             let index = Index::open(&self.index_file)?;
@@ -744,9 +751,8 @@ impl Satchel {
             if self.has_material(&name)? {
                 return Err(Error::Denied(format!(
                     "{} 没有登记，但存放目录或回收站里已有它的资料，没有登记。\
-                     这种项目只能由用户本人登记，登记文件是 {}；新项目请换一个名称",
-                    printable(&name.to_string()),
-                    shown(&Registry::file(&self.layout, &name))
+                     这种项目只能由用户本人在 Satchel 界面的“项目登记”里登记；新项目请换一个名称",
+                    printable(&name.to_string())
                 )));
             }
         }
@@ -756,7 +762,7 @@ impl Satchel {
 
     /// 项目目录里或回收站里有没有东西。登记之后就能读到它们，所以 agent 不能登记这样的项目，
     /// 否则等于绕过“跨项目访问”。空目录不算：登记做到一半被中断时会留下。
-    fn has_material(&self, name: &ProjectName) -> Result<bool> {
+    pub(crate) fn has_material(&self, name: &ProjectName) -> Result<bool> {
         let dir = self.layout.root.join(&name.client).join(&name.name);
         let empty = match fs::read_dir(&dir) {
             Ok(mut entries) => entries.next().is_none(),
@@ -787,14 +793,13 @@ impl Satchel {
 
     fn not_from_here(&self, name: &ProjectName, why: &str) -> Error {
         Error::Denied(format!(
-            "{why}，没有登记。命令行只能登记新项目；确实要给 {} 加代码目录，请用户修改这个登记文件：{}",
-            printable(&name.to_string()),
-            shown(&Registry::file(&self.layout, name))
+            "{why}，没有登记。命令行只能登记新项目；确实要给 {} 加代码目录，请用户在 Satchel 界面的“项目登记”里操作",
+            printable(&name.to_string())
         ))
     }
 
     /// 已有登记但读不出来时不能覆盖。原因里带有路径，只给有权看到的。
-    fn check_readable(&self, registry: &Registry, name: &ProjectName) -> Result<()> {
+    pub(crate) fn check_readable(&self, registry: &Registry, name: &ProjectName) -> Result<()> {
         match registry.broken.iter().find(|b| &b.name == name) {
             Some(broken) if self.can_view(name) => Err(Error::Corrupt(broken.message.clone())),
             Some(_) => Err(Error::Corrupt(format!(
@@ -1390,24 +1395,20 @@ impl Satchel {
     // ---- 永久删除 ----
 
     /// 命令行没有这些功能；万一有人接上，也在这里挡住。
-    fn only_human(&self) -> Result<()> {
-        if self.caller.agent {
-            Err(Error::Denied("永久删除只能由用户在界面上操作".into()))
-        } else {
-            Ok(())
-        }
+    pub(crate) fn only_human(&self, what: &str) -> Result<()> {
+        if self.caller.agent { Err(Error::Denied(format!("{what}只能由用户在界面上操作"))) } else { Ok(()) }
     }
 
     /// 清理旧版本会删多少、释放多少。只看不删。
     pub fn plan_cleanup(&self) -> Result<Cleanup> {
-        self.only_human()?;
+        self.only_human("永久删除")?;
         let session = self.begin()?;
         Ok(self.cleanup(&session, Timestamp::now())?.0)
     }
 
     /// 按用户确认过的数字清理。之后情况有变就不执行，要重新确认。
     pub fn clean_versions(&self, confirmed: &Cleanup) -> Result<()> {
-        self.only_human()?;
+        self.only_human("永久删除")?;
         let session = self.begin()?;
         let (now, gone) = self.cleanup(&session, confirmed.at())?;
         if !now.same_plan(confirmed) {
@@ -1426,7 +1427,7 @@ impl Satchel {
 
     /// 永久删除回收站里的这些条目和它们的旧版本，无法恢复。读不出来的条目不在其中，也不受影响。
     pub fn purge_trash(&self, trash_ids: &[String]) -> Result<Purged> {
-        self.only_human()?;
+        self.only_human("永久删除")?;
         let session = self.begin()?;
         let (items, _) = self.layout.trash()?;
         let (chosen, others): (Vec<&TrashItem>, Vec<&TrashItem>) =

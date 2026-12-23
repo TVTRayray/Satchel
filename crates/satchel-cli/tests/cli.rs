@@ -696,17 +696,15 @@ fn registration_cannot_extend_a_project() {
     env.ok("home", &["project", "register", "--client", "乙方", "--name", "公共", "--no-repo"]);
     let evil = env.dir("evil");
     let evil = evil.to_str().unwrap();
-    let registered = |client: &str, name: &str| {
-        let file = env.dir("store").join(client).join(name).join(".project.json");
-        (file.clone(), fs::read(file).unwrap())
-    };
+    let registered =
+        |client: &str, name: &str| fs::read(env.dir("store").join(client).join(name).join(".project.json")).unwrap();
 
     for switches in ["", "cross_project = true"] {
         env.permissions(switches);
         for (client, name) in [("乙方", "接口"), ("甲方", "没有目录"), ("甲方", "公共"), ("乙方", "公共")]
         {
             let before = env.snapshot("store", &[".tmp"]);
-            let (file, text) = registered(client, name);
+            let text = registered(client, name);
             let args = ["project", "register", "--client", client, "--name", name, "--repo", evil];
             // 单独写、和已有的写在一起、在那个目录里直接登记，都一样。
             let other = env.dir("other");
@@ -714,10 +712,10 @@ fn registration_cannot_extend_a_project() {
             for (cwd, args) in [("home", &args[..]), ("home", &both[..]), ("evil", &args[..6])] {
                 let (code, message) = env.fail(cwd, args);
                 assert_eq!(code, 3, "{args:?}: {message}");
-                assert!(message.contains(file.to_str().unwrap()), "要说明改哪个登记文件：{message}");
+                assert!(message.contains("项目登记"), "要说明去哪里改：{message}");
                 assert!(!message.contains(other.to_str().unwrap()), "不能透露登记了哪些目录：{message}");
             }
-            assert_eq!(registered(client, name).1, text);
+            assert_eq!(registered(client, name), text);
             assert!(env.snapshot("store", &[".tmp"]) == before);
             assert_eq!(env.fail("evil", &["list"]).0, 6);
             assert_eq!(env.fail("evil", &["add", "/etc/hostname"]).0, 6);
@@ -763,7 +761,7 @@ fn unregistered_material_cannot_be_claimed() {
     let denied = |name: &str| {
         let before = env.snapshot("store", &[".tmp"]);
         let (code, message) = env.fail("evil", &["project", "register", "--client", "乙方", "--name", name]);
-        assert!(code == 3 && message.contains(".project.json"), "{name}: {message}");
+        assert!(code == 3 && message.contains("项目登记"), "{name}: {message}");
         assert!(env.snapshot("store", &[".tmp"]) == before, "{name}");
         assert_eq!(env.fail("evil", &["list"]).0, 6);
     };
@@ -1300,4 +1298,19 @@ fn killed_writers_leave_a_consistent_store() {
         }
         assert!(!path.to_string_lossy().contains(".bad-"));
     }
+}
+
+#[test]
+fn registering_can_install_the_commit_check() {
+    let env = Env::new();
+    let register = ["project", "register", "--client", "甲方", "--name", "报表", "--pre-commit"];
+    let out = env.ok("wt/报表-修复", &register);
+    assert!(out.contains("提交前检查已装好"), "{out}");
+    assert!(env.dir("code/.git/hooks/pre-commit").is_file());
+    assert_eq!(env.git("code", &["status", "--porcelain"]), "");
+    // 登记成功、检查装不上时，两件事都要说清楚。
+    fs::create_dir(env.dir("plain")).unwrap();
+    let (code, message) =
+        env.fail("plain", &["project", "register", "--client", "丁方", "--name", "新", "--pre-commit"]);
+    assert!(code == 1 && message.contains("已登记 丁方/新") && message.contains("不是 git 仓库"), "{message}");
 }

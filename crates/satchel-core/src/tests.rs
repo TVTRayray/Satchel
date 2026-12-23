@@ -2364,3 +2364,6 @@ fn a_draft_can_be_kept_as_a_version() {
     f.add("b.log", "日志");
     assert_eq!(code(f.human().stash(&target("b.log"), Input::Reader(&mut &b"x"[..]))), "invalid");
 }
+
+#[path = "tests_manage.rs"]
+mod manage;

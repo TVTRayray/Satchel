@@ -108,7 +108,7 @@ fn current_dir() -> Result<PathBuf> {
 
 struct Failure {
     error: Error,
-    /// 一次处理多个文件时，出错之前已经完成的部分。
+    /// 出错之前已经完成的部分，例如一次处理多个文件时。
     completed: Option<Box<(String, Value)>>,
 }
 
@@ -189,7 +189,19 @@ fn run(satchel: &Satchel, command: Command) -> Result<Output, Failure> {
                 _ => a.repo,
             };
             let project = satchel.register(&Registration { client: Some(a.client), name: a.name, repos })?;
-            Ok(Output::Report(format!("已登记 {}", project_text(&project)), project_json(&project)))
+            let mut text = format!("已登记 {}", project_text(&project));
+            let mut value = project_json(&project);
+            if a.pre_commit {
+                for repo in &project.repos {
+                    // 登记已经做成了，说清楚只差这一步。
+                    if let Err(error) = satchel.set_hook(&repo.dir, true) {
+                        return Err(Failure { error, completed: Some(Box::new((text, value))) });
+                    }
+                }
+                text.push_str("，提交前检查已装好");
+                value["pre_commit"] = json!(true);
+            }
+            Ok(Output::Report(text, value))
         }
         Command::Add(a) => add(satchel, a),
         Command::List(a) => {

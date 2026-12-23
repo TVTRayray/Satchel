@@ -104,8 +104,8 @@ pub enum ProjectCommand {
     /// 登记新项目；对应多个仓库时要一次写全
     ///
     /// 用同样的内容再登记一次不会改动什么。已经登记过的项目不能再加代码目录，“公共”也不能登记代码目录：
-    /// 确实需要时，由用户修改该项目目录里的 .project.json。没登记、但存放目录或回收站里已有资料的，
-    /// 也只能由用户登记。
+    /// 确实需要时，由用户在 Satchel 界面的“项目登记”里操作。没登记、但存放目录或回收站里已有资料的，
+    /// 也只能由用户在界面里登记。
     Register(RegisterArgs),
     /// 列出所有已登记的项目
     List,
@@ -125,6 +125,9 @@ pub struct RegisterArgs {
     /// 没有代码目录，例如存放跨项目资料的“公共”
     #[arg(long, conflicts_with = "repo", requires = "name")]
     pub no_repo: bool,
+    /// 同时在代码仓库的 .git/hooks 里装上提交前检查，拦下新增的文档、日志、Office 和 PDF
+    #[arg(long, conflicts_with = "no_repo")]
+    pub pre_commit: bool,
 }
 
 #[derive(Args)]

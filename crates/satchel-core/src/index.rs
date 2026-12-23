@@ -91,6 +91,13 @@ impl Index {
         Ok(Index { db })
     }
 
+    /// 把现在的内容完整地复制成另一个索引文件。
+    pub fn copy_to(&self, file: &Path) -> Result<()> {
+        let path = file.to_str().ok_or_else(|| Error::Config("索引目录的路径不是 UTF-8".into()))?;
+        self.db.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
+    }
+
     pub fn begin(&self) -> Result<()> {
         Ok(self.db.execute_batch("BEGIN IMMEDIATE")?)
     }

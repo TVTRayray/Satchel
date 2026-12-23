@@ -1,12 +1,19 @@
-//! 配置文件：存放路径、五个权限开关和外部软件。命令行只读它，由用户本人修改。
+//! 配置文件：存放路径、五个权限开关和外部软件。命令行只读它；用户在界面里改，也可以直接改文件，
+//! 所以写入时只动要改的那几个值，注释和其他内容原样留着。
 
-use crate::error::{Error, IoContext, Result};
+use crate::{
+    error::{Error, IoContext, Result},
+    fsx::{self, Staged},
+    layout::Layout,
+    names::shown,
+};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
 };
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -56,23 +63,107 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::ConfigMissing(path)),
             other => other.at("读取配置", &path)?,
         };
-        let file: ConfigFile = toml::from_str(&text)
-            .map_err(|e| Error::Config(format!("配置文件 {} 有错误，所有命令都不会执行：\n{e}", path.display())))?;
-        let root = match file.root.strip_prefix("~/") {
-            Some(rest) => home()?.join(rest),
-            None => PathBuf::from(&file.root),
-        };
-        if !root.is_absolute() {
-            return Err(Error::Config(format!(
+        let file = parse(&path, &text)?;
+        let root = expand(Path::new(&file.root)).map_err(|_| {
+            Error::Config(format!(
                 "配置文件 {} 里的 root 必须是绝对路径或以 ~/ 开头，现在是 {:?}",
                 path.display(),
                 file.root
-            )));
-        }
+            ))
+        })?;
         let open_with =
             file.open_with.into_iter().map(|(k, v)| (k.trim_start_matches('.').to_lowercase(), v)).collect();
         Ok(Config { path, root, permissions: file.permissions, open_with })
     }
+
+    /// 第一次使用时新建配置。存放目录要由用户先建好；已有配置时不覆盖。
+    pub fn create(root: &Path) -> Result<()> {
+        let (path, root) = (Config::location()?, expand(root)?);
+        Layout::open(&root)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).at("新建目录", dir)?;
+        }
+        let mut doc = DocumentMut::new();
+        set_root(&mut doc, &root)?;
+        set_permissions(&mut doc, Permissions::default());
+        let staged = check(&path, &doc)?;
+        fsx::rename_noreplace(&staged.path, &path).at("新建配置", &path)?;
+        staged.placed();
+        Ok(())
+    }
+
+    pub(crate) fn save_root(&self, root: &Path) -> Result<()> {
+        self.rewrite(|doc| set_root(doc, root))
+    }
+
+    pub(crate) fn save_permissions(&self, permissions: Permissions) -> Result<()> {
+        self.rewrite(|doc| {
+            set_permissions(doc, permissions);
+            Ok(())
+        })
+    }
+
+    fn rewrite(&self, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
+        // 配置文件可能是指向别处的链接，改它指向的那个，不把链接换成普通文件。
+        let path = self.path.canonicalize().at("打开配置", &self.path)?;
+        let text = fs::read_to_string(&path).at("读取配置", &path)?;
+        parse(&path, &text)?;
+        let mut doc: DocumentMut = text.parse().map_err(|e| Error::Config(format!("{} 有错误：{e}", shown(&path))))?;
+        change(&mut doc)?;
+        let staged = check(&path, &doc)?;
+        let mode = fs::metadata(&path).at("读取配置", &path)?.permissions();
+        fs::set_permissions(&staged.path, mode).at("设置权限", &staged.path)?;
+        fs::rename(&staged.path, &path).at("写入配置", &path)?;
+        staged.placed();
+        Ok(())
+    }
+}
+
+/// 写到配置文件旁边，等着换上去。写出来的先确认自己读得懂。
+fn check(path: &Path, doc: &DocumentMut) -> Result<Staged> {
+    let text = doc.to_string();
+    parse(path, &text)?;
+    fsx::stage(path.parent().unwrap_or(Path::new("/")), &mut text.as_bytes())
+}
+
+fn parse(path: &Path, text: &str) -> Result<ConfigFile> {
+    toml::from_str(text)
+        .map_err(|e| Error::Config(format!("配置文件 {} 有错误，所有命令都不会执行：\n{e}", path.display())))
+}
+
+fn set_root(doc: &mut DocumentMut, root: &Path) -> Result<()> {
+    let root = root.to_str().ok_or_else(|| Error::BadRoot("存放路径不是 UTF-8，无法使用".into()))?;
+    put(doc.entry("root").or_insert(Item::None), root.into());
+    Ok(())
+}
+
+fn set_permissions(doc: &mut DocumentMut, p: Permissions) {
+    let section = doc.entry("permissions").or_insert(Item::Table(Table::new()));
+    let values =
+        [("add", p.add), ("view", p.view), ("edit", p.edit), ("delete", p.delete), ("cross_project", p.cross_project)];
+    for (key, on) in values {
+        put(&mut section[key], on.into());
+    }
+}
+
+/// 换掉值，留着同一行的注释。
+fn put(item: &mut Item, mut new: Value) {
+    if let Some(old) = item.as_value() {
+        *new.decor_mut() = old.decor().clone();
+    }
+    *item = Item::Value(new);
+}
+
+/// 把开头的 `~` 换成主目录；其余必须是绝对路径。
+pub(crate) fn expand(path: &Path) -> Result<PathBuf> {
+    let full = match path.strip_prefix("~") {
+        Ok(rest) => home()?.join(rest),
+        Err(_) => path.to_path_buf(),
+    };
+    if full.is_absolute() {
+        return Ok(full);
+    }
+    Err(Error::Invalid(format!("{} 必须是绝对路径或以 ~/ 开头", shown(path))))
 }
 
 /// 索引放在这里；它可以随时删除。

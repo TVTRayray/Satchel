@@ -18,7 +18,7 @@ use crate::{
     error::{Error, IoContext, Result},
     fsx::{self, FORMAT, Staged},
     git,
-    names::{ProjectName, StorePath, is_log, printable},
+    names::{ProjectName, StorePath, is_log, printable, shown},
     scan::Warning,
 };
 use jiff::Timestamp;
@@ -38,6 +38,17 @@ use std::{
 const ALERT_FILES: [&str; 2] = [".alerts.json", ".alerts-more.json"];
 /// 命令行说过、用户还没在界面上看过的，全部提示文件加起来最多留这么多条。
 const TOLD_ALERTS: usize = 200;
+
+/// 换到别处之后，留在旧存放目录里的说明。
+pub(crate) const MOVED: &str = ".moved.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct MovedRecord {
+    pub format: u32,
+    pub id: String,
+    pub to: PathBuf,
+    pub at: Timestamp,
+}
 
 /// 超过这个大小的文件不留版本。
 pub const VERSION_SIZE_LIMIT: u64 = 50 * 1024 * 1024;
@@ -184,6 +195,7 @@ impl Layout {
         if root.to_str().is_none() {
             return Err(Error::BadRoot("存放路径不是 UTF-8，无法使用".into()));
         }
+        check_moved(&root)?;
         if let Some(repo) = git::enclosing(&root) {
             return Err(Error::BadRoot(format!(
                 "存放路径 {} 位于 git 仓库 {} 内。请用户在配置里换一个仓库之外的目录",
@@ -450,6 +462,16 @@ impl Layout {
         fsx::write_json(&self.tmp(), &path, &AlertFile { format: FORMAT, alerts })
     }
 
+    /// 逐条改写还留着的提示。读不了的由 check_alert_files 说明。
+    pub fn rewrite_alerts(&self, change: impl Fn(&mut Alert)) -> Result<()> {
+        for name in self.alert_files() {
+            if fsx::read_json::<AlertFile>(&self.root.join(&name)).is_ok() {
+                self.update_alerts(&name, |alerts| alerts.iter_mut().for_each(&change))?;
+            }
+        }
+        Ok(())
+    }
+
     /// 独占整个存放路径。进程退出或被杀时由系统释放。
     pub fn lock(&self) -> Result<File> {
         let path = self.root.join(".lock");
@@ -460,11 +482,15 @@ impl Layout {
         let start = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => {
+                    // 等锁的时候可能刚好换了存放路径，不能再往旧目录里写。
+                    check_moved(&self.root)?;
+                    return Ok(file);
+                }
                 Err(TryLockError::Error(e)) => return Err(e).at("锁定", &path),
                 Err(TryLockError::WouldBlock) if start.elapsed() > LOCK_TIMEOUT => {
                     return Err(Error::Busy(
-                        "另一个 Satchel 进程占用存放目录超过 30 秒，可能在重建索引，请稍后重试".into(),
+                        "另一个 Satchel 进程占用存放目录超过 30 秒，可能在重建索引或更换存放路径，请稍后重试".into(),
                     ));
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
@@ -727,6 +753,18 @@ fn guess_project(entry_dir: &Path) -> Option<ProjectName> {
     io::Read::read_to_end(&mut fsx::open_plain(&entry_dir.join("entry.json")).ok()?, &mut text).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&text).ok()?;
     Some(StorePath::parse(value.get("path")?.as_str()?)?.project)
+}
+
+fn check_moved(root: &Path) -> Result<()> {
+    match fsx::read_json::<MovedRecord>(&root.join(MOVED))? {
+        None => Ok(()),
+        Some(moved) => Err(Error::BadRoot(format!(
+            "存放目录已经换到 {}，{} 是换下来的旧目录。请重试一次；还是这样，就请用户检查配置文件里的 root。\
+             确实要改回旧目录的，删掉里面的 {MOVED}",
+            shown(&moved.to),
+            shown(root)
+        ))),
+    }
 }
 
 fn check_real_dir(dir: &Path) -> Result<()> {

@@ -48,7 +48,7 @@ impl RepoRef {
         Ok(repo)
     }
 
-    fn same(&self, other: &RepoRef) -> bool {
+    pub(crate) fn same(&self, other: &RepoRef) -> bool {
         let git = |common: &PathBuf| self.recorded(common) || self.now_uses(common);
         self.dir == other.dir || other.git_common_dir.as_ref().is_some_and(git)
     }
@@ -148,15 +148,7 @@ impl Registry {
     pub fn register(&self, layout: &Layout, name: &ProjectName, repos: Vec<RepoRef>) -> Result<Project> {
         check_name("客户", &name.client)?;
         check_name("项目", &name.name)?;
-        for repo in &repos {
-            if let Some(owner) = self.matching(|r| r.same(repo)).into_iter().find(|p| &p.name != name) {
-                return Err(Error::Exists(format!(
-                    "{} 已经登记给项目 {}",
-                    shown(&repo.dir),
-                    printable(&owner.name.to_string())
-                )));
-            }
-        }
+        self.check_free(name, &repos)?;
         let mut project = self.get(name).cloned().unwrap_or_else(|| Project {
             name: name.clone(),
             repos: Vec::new(),
@@ -169,11 +161,30 @@ impl Registry {
                 None => project.repos.push(repo),
             }
         }
-        let path = layout.project_dir(name)?.join(FILE);
+        self.save(layout, &project)?;
+        Ok(project)
+    }
+
+    /// 一个代码目录只能属于一个项目。
+    pub fn check_free(&self, name: &ProjectName, repos: &[RepoRef]) -> Result<()> {
+        for repo in repos {
+            if let Some(owner) = self.matching(|r| r.same(repo)).into_iter().find(|p| &p.name != name) {
+                return Err(Error::Exists(format!(
+                    "{} 已经登记给项目 {}",
+                    shown(&repo.dir),
+                    printable(&owner.name.to_string())
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 写登记文件。调用方要持有锁，并确认过内容。
+    pub fn save(&self, layout: &Layout, project: &Project) -> Result<()> {
+        let path = layout.project_dir(&project.name)?.join(FILE);
         fsx::checkpoint("project-dir");
         let file = ProjectFile { format: FORMAT, registered_at: project.registered_at, repos: project.repos.clone() };
-        fsx::write_json(&layout.tmp(), &path, &file)?;
-        Ok(project)
+        fsx::write_json(&layout.tmp(), &path, &file)
     }
 }
 

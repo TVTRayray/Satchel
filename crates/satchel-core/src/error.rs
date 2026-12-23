@@ -6,7 +6,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
-        "还没有配置 Satchel。请用户本人按下面做一次（agent 不要代做）：\n\
+        "还没有配置 Satchel。请用户本人打开 Satchel 界面，按提示选好存放路径（agent 不要代做）。\n\
+         也可以由用户自己写配置文件：\n\
          1. 选一个不在任何 git 仓库里的空目录作为存放路径，例如：mkdir -p ~/satchel\n\
          2. 新建 {}，写入：\n\
          \n\
