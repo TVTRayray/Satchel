@@ -535,7 +535,7 @@ impl Layout {
 
     // ---- 基线与旧版本 ----
 
-    fn object_path(&self, hash: &str) -> PathBuf {
+    pub fn object_path(&self, hash: &str) -> PathBuf {
         self.root.join(".versions/objects").join(&hash[..2]).join(hash)
     }
 
@@ -583,7 +583,7 @@ impl Layout {
         Ok(staged)
     }
 
-    fn history_path(&self, id: &str) -> PathBuf {
+    pub fn history_path(&self, id: &str) -> PathBuf {
         self.root.join(".versions/files").join(format!("{id}.json"))
     }
 

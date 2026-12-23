@@ -4,6 +4,7 @@
 //! 界面以 [`Caller::human`] 打开。存放路径里的文件和 JSON 是唯一依据，索引随时可以删掉重建。
 
 mod api;
+mod cleanup;
 mod config;
 mod error;
 mod fsx;
@@ -23,8 +24,10 @@ pub use api::{
     Registration, Reindexed, Satchel, Scope, SearchResult, Status, Target, TrashEntry, TrashList, UnreadableTrash,
     Versions,
 };
+pub use cleanup::{Cleanup, KEEP_DAYS, KEEP_VERSIONS, Purged};
 pub use config::{Config, Permissions};
 pub use error::{Error, Result};
+pub use git::repo_of;
 pub use index::TEXT_INDEX_LIMIT;
 pub use layout::{VERSION_SIZE_LIMIT, VersionRecord, keeps_versions};
 pub use names::{DEFAULT_CLIENT, DEFAULT_TASK, ProjectName, SHARED_PROJECT, Usage, is_log, printable};

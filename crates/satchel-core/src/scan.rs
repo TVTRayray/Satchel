@@ -77,6 +77,11 @@ impl Snapshot {
         fsx::write_json(&layout.tmp(), &path, &TaskMeta { format: FORMAT, files })
     }
 
+    /// 全部记录，含暂时读不了的文件。
+    pub fn all_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.nodes.values().map(|n| &n.entry).chain(self.unreadable.values())
+    }
+
     /// `path` 所在的、不能动的目录和原因。
     pub fn sealed(&self, path: &str) -> Option<(&str, &str)> {
         let found = self.sealed.iter().find(|(dir, _)| is_under(path, dir));

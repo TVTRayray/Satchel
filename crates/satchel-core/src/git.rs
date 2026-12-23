@@ -54,6 +54,11 @@ pub(crate) fn enclosing(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// 文件在哪个 git 仓库里。在仓库里的只能复制存入，不能移动。
+pub fn repo_of(file: &Path) -> Option<PathBuf> {
+    enclosing(&file.canonicalize().ok()?)
+}
+
 fn is_git_dir(p: &Path) -> bool {
     p.join("HEAD").is_file() && p.join("objects").is_dir() && p.join("refs").is_dir()
 }

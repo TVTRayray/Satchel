@@ -2158,3 +2158,209 @@ fn linked_files_stay_inside_the_project() {
         assert_eq!(file.linked(&root, link).as_ref(), Some(real), "{link}");
     }
 }
+
+// ---- 永久删除 ----
+
+impl Fixture {
+    fn objects(&self) -> usize {
+        let dirs = fs::read_dir(self.dir("store/.versions/objects")).unwrap();
+        dirs.map(|d| fs::read_dir(d.unwrap().path()).unwrap().count()).sum()
+    }
+
+    fn history(&self, id: &str) -> PathBuf {
+        self.dir("store/.versions/files").join(format!("{id}.json"))
+    }
+
+    /// 把第 1 到 `upto` 版改成 `days` 天前被替换的。
+    fn age(&self, id: &str, upto: u64, days: i64) {
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(self.history(id)).unwrap()).unwrap();
+        let then = jiff::Timestamp::now().checked_sub(jiff::SignedDuration::from_hours(days * 24)).unwrap();
+        for version in value["versions"].as_array_mut().unwrap() {
+            if version["n"].as_u64().unwrap() <= upto {
+                version["replaced_at"] = then.to_string().into();
+            }
+        }
+        fs::write(self.history(id), value.to_string()).unwrap();
+    }
+
+    fn numbers(&self, name: &str) -> Vec<u32> {
+        self.versions(name).into_iter().map(|v| v.n).collect()
+    }
+
+    /// 存放目录里除锁和临时文件以外的全部内容。
+    fn everything(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out)
+                } else {
+                    out.push((path.clone(), fs::read(&path).unwrap_or_default()))
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.dir("store"), &mut out);
+        out.sort();
+        out
+    }
+}
+
+/// `a.md` 有 15 个旧版本“一1”到“一15”，当前是“一16”；前 `aged` 个是 100 天前的。
+fn with_versions(aged: u64) -> (Fixture, FileInfo) {
+    let f = Fixture::new();
+    let file = f.add("a.md", "一1");
+    for i in 2..=16 {
+        f.write("a.md", &format!("一{i}")).unwrap();
+    }
+    f.age(&file.id, aged, 100);
+    (f, file)
+}
+
+#[test]
+fn cleanup_follows_both_limits() {
+    let (f, _) = with_versions(3);
+    // 超过 10 个的有 5 个，其中只有 3 个满 90 天。
+    let plan = f.human().plan_cleanup().unwrap();
+    assert_eq!((plan.versions, plan.files, plan.freed), (3, 1, 3 * 4));
+    assert_eq!(plan.used, 9 * 4 + 6 * 5);
+
+    let (f, file) = with_versions(15);
+    // 第 1 版的内容正是另一个文件现在的内容，第 2 版在回收站的文件里，第 3 版写在损坏后另存的记录里。
+    f.add("b.md", "一1");
+    f.add("c.md", "一2");
+    let trashed = f.agent().delete(&target("c.md")).unwrap().trash_id;
+    let hash = f.versions("a.md")[2].hash.clone();
+    fs::write(f.history(&file.id).with_extension("json.bad-abc"), format!("坏了 \"{hash}\"")).unwrap();
+    let before = f.everything();
+    assert_eq!(code(f.agent().plan_cleanup()), "permission_denied");
+    let plan = f.human().plan_cleanup().unwrap();
+    assert_eq!((plan.versions, plan.freed), (5, 2 * 4), "只有第 4、5 版没有别处要用");
+    assert_eq!(code(f.agent().clean_versions(&plan)), "permission_denied");
+    assert!(f.everything() == before, "只看不删");
+
+    let objects = f.objects();
+    f.human().clean_versions(&plan).unwrap();
+    assert_eq!(f.numbers("a.md"), (6..=15).collect::<Vec<_>>());
+    assert_eq!(f.objects(), objects - 2);
+    for n in 6..=15 {
+        assert_eq!(f.content("a.md", Some(n)), format!("一{n}"));
+    }
+    assert_eq!((f.content("a.md", None), f.content("b.md", None)), ("一16".into(), "一1".into()));
+    f.human().restore(&trashed, None).unwrap();
+    assert_eq!(f.content("c.md", None), "一2");
+    // 当前内容的备份还在：外部改坏了也找得回来。
+    fs::write(f.disk("工作文档/a.md"), "外部改的").unwrap();
+    assert_eq!(f.content("a.md", Some(16)), "一16");
+    fs::remove_file(f.disk("工作文档/b.md")).unwrap();
+    assert_eq!(f.human().trash(&Scope::All).unwrap().entries[0].name, "b.md");
+    // 刚才又多了一版，满 90 天的第 6 版轮到了；再清一次就没有了。
+    let plan = f.human().plan_cleanup().unwrap();
+    assert_eq!(plan.versions, 1);
+    f.human().clean_versions(&plan).unwrap();
+    assert_eq!(f.human().plan_cleanup().unwrap().versions, 0);
+}
+
+#[test]
+fn versions_of_trashed_files_are_not_cleaned() {
+    let (f, _) = with_versions(15);
+    let id = f.agent().delete(&target("a.md")).unwrap().trash_id;
+    assert_eq!(f.human().plan_cleanup().unwrap().versions, 0);
+    f.human().restore(&id, None).unwrap();
+    assert_eq!(f.numbers("a.md").len(), 15);
+    assert_eq!(f.human().plan_cleanup().unwrap().versions, 5);
+}
+
+#[test]
+fn cleanup_does_only_what_was_confirmed() {
+    let (f, _) = with_versions(15);
+    let plan = f.human().plan_cleanup().unwrap();
+    f.write("a.md", "又改了").unwrap();
+    let before = f.everything();
+    assert_eq!(code(f.human().clean_versions(&plan)), "busy");
+    assert!(f.everything() == before);
+
+    // 有一份记录读不了，就不知道它需要哪些内容。
+    let plan = f.human().plan_cleanup().unwrap();
+    let locked = f.dir("store/乙方/接口");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = f.human().clean_versions(&plan).unwrap_err();
+    let purge = f.human().purge_trash(&[]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(refused.code() == "corrupt" && refused.to_string().contains("什么都没有删"), "{refused}");
+    assert!(purge.is_err());
+    assert!(f.everything() == before);
+}
+
+#[test]
+fn an_interrupted_cleanup_can_be_finished() {
+    let (f, _) = with_versions(15);
+    let id = f.agent().delete(&target("a.md")).map(|t| t.trash_id).unwrap();
+    let interrupt = |act: &dyn Fn()| {
+        hook::set(|step| {
+            if step == "objects-removed" {
+                panic!("被杀")
+            }
+        });
+        assert!(catch_unwind(AssertUnwindSafe(act)).is_err());
+        hook::clear();
+    };
+    f.human().restore(&id, None).unwrap();
+    let plan = f.human().plan_cleanup().unwrap();
+    interrupt(&|| f.human().clean_versions(&plan).unwrap());
+    let plan = f.human().plan_cleanup().unwrap();
+    assert_eq!((plan.versions, plan.freed), (5, 0), "还列着，再清一次即可");
+    f.human().clean_versions(&plan).unwrap();
+    assert_eq!((f.numbers("a.md").len(), f.objects()), (10, 11));
+
+    let id = f.agent().delete(&target("a.md")).unwrap().trash_id;
+    interrupt(&|| _ = f.human().purge_trash(std::slice::from_ref(&id)).unwrap());
+    assert_eq!(f.human().trash(&Scope::All).unwrap().entries.len(), 1);
+    f.human().purge_trash(&[id]).unwrap();
+    assert_eq!(f.objects(), 0, "没有留下没人认得的内容");
+}
+
+#[test]
+fn purging_removes_only_the_chosen_entries() {
+    let (f, file) = with_versions(0);
+    f.add("b.md", "一3");
+    f.add("c.md", "丙");
+    f.add("d.log", "日志");
+    let trash = |name: &str| f.agent().delete(&target(name)).unwrap().trash_id;
+    let (a, c, log) = (trash("a.md"), trash("c.md"), trash("d.log"));
+    let broken = trash("b.md");
+    let record = f.dir("store/.trash").join(&broken).join("entry.json");
+    fs::write(&record, fs::read_to_string(&record).unwrap().replace("\"deleted_at\"", "\"x\"")).unwrap();
+
+    let before = f.everything();
+    assert_eq!(code(f.agent().purge_trash(std::slice::from_ref(&a))), "permission_denied");
+    assert!(f.everything() == before);
+    let overview = f.human().overview().unwrap();
+    assert_eq!((overview.trash.len(), overview.unreadable_trash.len()), (3, 1));
+
+    let done = f.human().purge_trash(&[a.clone(), log, broken.clone(), "zzzzzzzzzzzz".into()]).unwrap();
+    // 16 份内容里的“一3”还要给读不出来的那个条目留着；另加回收站里的两个文件。
+    assert_eq!((done.files, done.freed), (2, 8 * 4 + 7 * 5 + 5 + 6));
+    assert!(!f.history(&file.id).exists() && !f.dir("store/.trash").join(&a).exists());
+    assert!(record.with_file_name("file").join("b.md").exists(), "读不出来的不动");
+    assert_eq!(f.objects(), 2);
+    f.human().restore(&c, None).unwrap();
+    assert_eq!(f.content("c.md", None), "丙");
+}
+
+#[test]
+fn a_draft_can_be_kept_as_a_version() {
+    let f = Fixture::new();
+    let file = f.add("a.md", "一");
+    f.write("a.md", "二").unwrap();
+    let stash = |text: &str| f.human().stash(&target(&file.id), Input::Reader(&mut text.as_bytes()));
+    assert_eq!(stash("我改的").unwrap(), Some(2));
+    assert_eq!(stash("二").unwrap(), None);
+    assert_eq!(f.content("a.md", None), "二");
+    assert_eq!((f.content("a.md", Some(1)), f.content("a.md", Some(2))), ("一".into(), "我改的".into()));
+    assert_eq!(f.versions("a.md")[1].written_by, "我");
+    f.write("a.md", "三").unwrap();
+    assert_eq!(f.content("a.md", Some(3)), "二");
+    f.add("b.log", "日志");
+    assert_eq!(code(f.human().stash(&target("b.log"), Input::Reader(&mut &b"x"[..]))), "invalid");
+}

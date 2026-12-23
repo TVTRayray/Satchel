@@ -1,6 +1,7 @@
 //! 对外的统一入口。每个操作先检查权限，再加锁、扫描、执行。
 
 use crate::{
+    cleanup::{self, Cleanup, Purged},
     config::{self, Config, Permissions},
     error::{Error, IoContext, Result},
     fsx::{self, FORMAT, Staged, Stat},
@@ -328,6 +329,8 @@ pub struct Overview {
     pub tasks: Vec<(ProjectName, String)>,
     /// 最近修改的在前。
     pub files: Vec<FileInfo>,
+    /// 最近删除的在前。
+    pub trash: Vec<TrashEntry>,
     pub unreadable_trash: Vec<UnreadableTrash>,
     /// 整个不能动的目录和原因，位置相对存放路径。多半是某个任务的记录读不出来；里面的文件不在 `files` 里。
     pub sealed: BTreeMap<String, String>,
@@ -875,13 +878,15 @@ impl Satchel {
             let project = ProjectName { client: parts.next()?.into(), name: parts.next()?.into() };
             Some((project, parts.next()?.to_owned()))
         });
+        let (trash, broken_trash) = self.layout.trash()?;
         Ok(Overview {
             root: self.layout.root.clone(),
             projects,
             broken_projects: broken,
             tasks: tasks.collect(),
             files: self.select(&session, None, &Filter::default()).into_iter().map(|(_, file)| file).collect(),
-            unreadable_trash: self.visible_broken(self.layout.trash()?.1, None),
+            trash: trash.iter().filter(|t| t.present).map(|t| trash_entry(&t.id, &t.record, &t.path)).collect(),
+            unreadable_trash: self.visible_broken(broken_trash, None),
             sealed: session.snap.sealed,
             warnings: session.snap.warnings,
             alerts: self.layout.peek_alerts().into_iter().map(Warning::from).collect(),
@@ -1188,6 +1193,26 @@ impl Satchel {
         Ok(Changed { file: self.info(&node), changed: true, saved_version })
     }
 
+    /// 把一份内容记成旧版本，不改动文件本身。界面里没保存的修改要让位给别人的改动时，用它留底。
+    ///
+    /// 与当前内容相同时不用留，返回 `None`。
+    pub fn stash(&self, target: &Target, input: Input<'_>) -> Result<Option<u32>> {
+        self.check_target(Action::Edit, target)?;
+        let (staged, _) = self.stage_input(input, false, "不能当作旧版本的来源")?;
+        let session = self.begin()?;
+        let node = self.resolve(&session, Action::Edit, target)?;
+        if staged.hash == node.entry.hash {
+            return Ok(None);
+        }
+        let now = Timestamp::now();
+        let (hash, size, changed_by) = (staged.hash.clone(), staged.size, self.caller.label.clone());
+        if !keeps_versions(node.path.name(), size) {
+            return Err(Error::Invalid(format!("“{}”这类文件不留旧版本", printable(node.path.name()))));
+        }
+        self.layout.keep_object(&staged)?;
+        self.layout.add_version(&node.path, &Entry { hash, size, changed_at: now, changed_by, ..node.entry }, now)
+    }
+
     /// 扫描时已留过基线；这里防的是 `.versions` 被人删过，以及文件刚变成要留版本的类型。
     fn ensure_baseline(&self, node: &Node, name: &str, file: &Path) -> Result<()> {
         if keeps_versions(name, node.entry.size) && !self.layout.has_object(&node.entry.hash, node.entry.size) {
@@ -1358,6 +1383,56 @@ impl Satchel {
         let node = self.commit(&mut session, None, path, entry)?;
         self.layout.remove_trash_dir(&item.id);
         Ok(self.info(&node))
+    }
+
+    // ---- 永久删除 ----
+
+    /// 命令行没有这些功能；万一有人接上，也在这里挡住。
+    fn only_human(&self) -> Result<()> {
+        if self.caller.agent {
+            Err(Error::Denied("永久删除只能由用户在界面上操作".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 清理旧版本会删多少、释放多少。只看不删。
+    pub fn plan_cleanup(&self) -> Result<Cleanup> {
+        self.only_human()?;
+        let session = self.begin()?;
+        Ok(self.cleanup(&session, Timestamp::now())?.0)
+    }
+
+    /// 按用户确认过的数字清理。之后情况有变就不执行，要重新确认。
+    pub fn clean_versions(&self, confirmed: &Cleanup) -> Result<()> {
+        self.only_human()?;
+        let session = self.begin()?;
+        let (now, gone) = self.cleanup(&session, confirmed.at())?;
+        if !now.same_plan(confirmed) {
+            return Err(Error::Busy("确认期间旧版本有变化，什么都没有删。请重新查看数量后再确认".into()));
+        }
+        now.run(&self.layout, &gone)
+    }
+
+    fn cleanup(&self, session: &Session, at: Timestamp) -> Result<(Cleanup, Vec<(String, u64)>)> {
+        let entries = || session.snap.nodes.values().map(|n| &n.entry);
+        let current = session.snap.all_entries().map(|e| e.hash.clone()).collect();
+        let trashed: HashSet<String> = self.layout.trash()?.0.into_iter().map(|t| t.record.entry.id).collect();
+        let live = entries().map(|e| e.id.clone()).filter(|id| !trashed.contains(id)).collect();
+        cleanup::plan(&self.layout, &live, &current, at)
+    }
+
+    /// 永久删除回收站里的这些条目和它们的旧版本，无法恢复。读不出来的条目不在其中，也不受影响。
+    pub fn purge_trash(&self, trash_ids: &[String]) -> Result<Purged> {
+        self.only_human()?;
+        let session = self.begin()?;
+        let (items, _) = self.layout.trash()?;
+        let (chosen, others): (Vec<&TrashItem>, Vec<&TrashItem>) =
+            items.iter().partition(|t| t.present && trash_ids.contains(&t.id));
+        let alive = session.snap.all_entries().chain(others.iter().map(|t| &t.record.entry));
+        let alive = alive.map(|e| e.id.clone()).collect();
+        let current = session.snap.all_entries().map(|e| e.hash.clone()).collect();
+        cleanup::purge(&self.layout, &chosen, &alive, &current)
     }
 
     // ---- 维护 ----

@@ -399,6 +399,7 @@ mod tests {
                 file("甲方/公共/设计/c.md", &[], 40),
                 file("乙方/接口/能耗/d.md", &["接口"], 200),
             ],
+            trash: vec![],
             unreadable_trash: vec![],
             sealed: BTreeMap::new(),
             warnings: vec![],
