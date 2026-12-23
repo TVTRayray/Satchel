@@ -209,7 +209,22 @@ fn repo() -> (Fixture, PathBuf) {
 #[test]
 fn hook_blocks_new_documents_only() {
     let (_f, dir) = repo();
-    let bad = ["设计 说明.md", "a.LOG", "b.log.1", "表.xlsx", "c.pdf", "子/d.docx", "引\"号.md", "readmex.md"];
+    let bad = [
+        "设计 说明.md",
+        "a.LOG",
+        "b.log.1",
+        "表.xlsx",
+        "c.pdf",
+        "子/d.docx",
+        "引\"号.md",
+        "readmex.md",
+        "README-需求分析.md",
+        "README_v2.md",
+        "readme.pdf",
+        "LICENSE-评审.docx",
+        "模板.xltx",
+        "放映.ppsx",
+    ];
     for file in bad {
         let path = dir.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -223,7 +238,17 @@ fn hook_blocks_new_documents_only() {
     // 该留在仓库的、改动和改名已有的文档、普通代码：不拦也不提醒。
     fs::create_dir_all(dir.join(".spec-workflow/a")).unwrap();
     fs::create_dir_all(dir.join("子")).unwrap();
-    for file in ["README.md", "子/readme.zh-CN.md", "LICENSE.md", "AGENTS.md", "CLAUDE.md", ".spec-workflow/a/b.md"] {
+    for file in [
+        "README.md",
+        "子/readme.zh-CN.md",
+        "README_en.md",
+        "图.dot",
+        "LICENSE.md",
+        "LICENSE-MIT",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".spec-workflow/a/b.md",
+    ] {
         fs::write(dir.join(file), "x").unwrap();
     }
     fs::write(dir.join("main.rs"), "x").unwrap();
@@ -260,6 +285,17 @@ fn hook_works_in_worktrees_first_commits_and_merges() {
     assert!(!ok && said.contains("b.md") && !said.contains("a.md"), "{said}");
     git(&dir, &["rm", "-q", "--cached", "b.md"]);
     assert!(git(&dir, &["commit", "-qm", "m"]).0);
+    fs::remove_file(dir.join("b.md")).unwrap();
+    // 有冲突的拣选：文档是对方提交里的，不拦。
+    fs::write(tree.join("main.rs"), "对方").unwrap();
+    fs::write(tree.join("c.md"), "x").unwrap();
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-qnm", "z"]);
+    assert!(!git(&dir, &["cherry-pick", "side"]).0);
+    fs::write(dir.join("main.rs"), "合好").unwrap();
+    git(&dir, &["add", "-A"]);
+    let (ok, said) = git(&dir, &["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    assert!(ok, "{said}");
     // 还没有任何提交的仓库。
     let other = f.dir("other");
     git(&other, &["init", "-q"]);
@@ -292,7 +328,10 @@ fn an_existing_hook_keeps_running_and_comes_back() {
     let old = fs::read_to_string(&path).unwrap() + "# 旧\n";
     fs::write(&path, old).unwrap();
     assert_eq!(hook_state(&dir), HookState::Outdated);
-    f.human().set_hook(&dir, false).unwrap();
+    // 可能是别人加的内容，留着并说明。
+    let note = f.human().set_hook(&dir, false).unwrap().unwrap();
+    let kept = note.rsplit(' ').next().unwrap();
+    assert!(fs::read_to_string(kept).unwrap().ends_with("# 旧\n"), "{note}");
     assert_eq!(fs::read(&path).unwrap(), original);
     // 不是我们装的，去掉时不动。
     f.human().set_hook(&dir, false).unwrap();
@@ -552,4 +591,110 @@ fn the_first_config_is_created_once() {
     let text = fs::read(&path).unwrap();
     assert_eq!(code(Config::create(&path, &f.dir("store"))), "io");
     assert_eq!(fs::read(&path).unwrap(), text);
+}
+
+// ---- 独立检查发现的问题 ----
+
+fn put_hook(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(".git/hooks").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn commit(dir: &Path, file: &str) -> (bool, String) {
+    fs::write(dir.join(file), "x").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "x"])
+}
+
+/// 原有的检查靠 `$0` 认自己是谁、找旁边的文件，接在后面运行时都要照旧。
+#[test]
+fn an_existing_hook_still_knows_its_own_name() {
+    let f = Fixture::new();
+    let dir = f.dir("code");
+    git(&dir, &["init", "-q"]);
+    put_hook(&dir, "旁边.sh", "echo 找到旁边的 >&2\n");
+    let body = "set -e\n. \"$(dirname \"$0\")/旁边.sh\"\n[ \"$(basename \"$0\")\" = pre-commit ] || exit 0\nexit 1\n";
+    for shebang in ["#!/bin/sh", "#!/bin/sh -e", "#!/usr/bin/env bash", "#! /usr/bin/env -S bash -e"] {
+        let text = format!("{shebang}\n{body}");
+        let path = put_hook(&dir, "pre-commit", &text);
+        f.human().set_hook(&dir, true).unwrap();
+        let (ok, said) = commit(&dir, "a.rs");
+        assert!(!ok && said.contains("找到旁边的"), "{shebang}: {said}");
+        f.human().set_hook(&dir, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    // 不是 shell 的没法这样运行：会看自己名称的不装，不看的照装。
+    let path = put_hook(&dir, "pre-commit", "#!/usr/bin/env ruby\nexit 1 if File.basename($0) == 'pre-commit'\n");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(code(f.human().set_hook(&dir, true)), "invalid");
+    assert_eq!((fs::read(&path).unwrap(), hook_state(&dir)), (before, HookState::Off));
+    put_hook(&dir, "pre-commit", "#!/usr/bin/env -S awk -f\nBEGIN { print \"来自 awk\" > \"/dev/stderr\"; exit 1 }\n");
+    f.human().set_hook(&dir, true).unwrap();
+    let (ok, said) = commit(&dir, "a.rs");
+    assert!(!ok && said.contains("来自 awk"), "{said}");
+}
+
+/// 另一个工具把我们的检查改名后接管，之后又重装：不能互相调用个没完。
+#[test]
+fn a_tool_that_takes_over_does_not_loop() {
+    let (f, dir) = repo();
+    let hooks = dir.join(".git/hooks");
+    fs::rename(hooks.join("pre-commit"), hooks.join("pre-commit.legacy")).unwrap();
+    let tool = "#!/bin/sh\necho 工具 >&2\nexec \"$(dirname \"$0\")/pre-commit.legacy\"\n";
+    let path = put_hook(&dir, "pre-commit", tool);
+    assert!(!commit(&dir, "a.md").0, "由那个工具接着运行也有效");
+    git(&dir, &["rm", "-qf", "a.md"]);
+    f.human().set_hook(&dir, true).unwrap();
+    assert_eq!(commit(&dir, "a.rs"), (true, "工具\n".into()));
+    assert!(!commit(&dir, "a.md").0);
+    f.human().set_hook(&dir, false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), tool);
+    assert!(!hooks.join("pre-commit.legacy").exists());
+}
+
+#[test]
+fn dropping_an_inner_directory_leaves_the_outer_hook() {
+    let (f, dir) = repo();
+    let inner = dir.join("inner");
+    fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    f.edit("乙方/接口", "乙方/接口", &["code/inner"]).unwrap();
+    fs::remove_dir_all(inner.join(".git")).unwrap();
+    f.human().unregister(&name("乙方/接口")).unwrap();
+    assert_eq!(hook_state(&dir), HookState::On);
+}
+
+#[test]
+fn a_failed_rename_keeps_the_directories_too() {
+    let f = Fixture::new();
+    fs::create_dir(f.dir("more")).unwrap();
+    f.add("a.md", "一");
+    fs::create_dir(f.dir("store/丙方")).unwrap();
+    fs::set_permissions(f.dir("store/丙方"), fs::Permissions::from_mode(0o555)).unwrap();
+    let before = f.owner("code");
+    assert_eq!(code(f.edit("甲方/报表", "丙方/报表", &["more"])), "io");
+    fs::set_permissions(f.dir("store/丙方"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((f.owner("code"), f.owner("more")), (before, None));
+}
+
+/// 从 A 换到 B，用户自己删掉 A，再换回 A：A 是正在用的，不能说它是旧目录。
+#[test]
+fn moving_back_does_not_list_the_current_store() {
+    let f = ready_to_move();
+    f.human().change_root(&f.dir("new"), &|_, _| {}).unwrap();
+    fs::remove_dir_all(f.dir("store")).unwrap();
+    fs::create_dir(f.dir("store")).unwrap();
+    f.at("new").change_root(&f.dir("store"), &|_, _| {}).unwrap();
+    let old = f.human().old_roots().unwrap();
+    assert_eq!(old.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), [f.dir("new")]);
+    let e = f.human().delete_old_root(&f.dir("store")).unwrap_err().to_string();
+    assert!(e.contains("正在用"), "{e}");
+    // 旧目录里有只读的目录也删得掉。
+    fs::set_permissions(f.dir("new/甲方/报表/日报/工作文档"), fs::Permissions::from_mode(0o555)).unwrap();
+    f.human().delete_old_root(&f.dir("new")).unwrap();
+    assert!(!f.dir("new").exists());
+    assert_eq!(f.human().overview().unwrap().files.len(), 2);
 }

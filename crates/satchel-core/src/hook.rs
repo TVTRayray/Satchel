@@ -21,6 +21,8 @@ const MARK: &str = "# satchel-pre-commit ";
 const NAME: &str = "pre-commit";
 /// 原来就有的检查改成这个名字，由我们的脚本接着运行。
 const NEXT: &str = "pre-commit.before-satchel";
+/// pre-commit 框架接管时，把当时的检查改成这个名字，再由它运行。
+const LEGACY: &str = "pre-commit.legacy";
 
 /// 一个代码目录的提交前检查现在怎么样。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,16 +52,26 @@ pub fn hook_state(dir: &Path) -> HookState {
     }
 }
 
-/// 装上或升级。原来就有的检查保留，在我们的后面运行。
-pub(crate) fn install(dir: &Path) -> Result<()> {
-    let repo =
-        git::discover(dir).ok_or_else(|| Error::Invalid(format!("{} 不是 git 仓库，不能装提交前检查", shown(dir))))?;
+/// 装上或升级。原来就有的检查保留，在我们的后面运行。返回要让用户知道的事。
+pub(crate) fn install(dir: &Path) -> Result<Option<String>> {
+    let repo = git::discover(dir)
+        .filter(|r| r.top == dir)
+        .ok_or_else(|| Error::Invalid(format!("{} 不是 git 仓库，不能装提交前检查", shown(dir))))?;
     let hooks = hooks_dir(&repo)?;
     fs::create_dir_all(&hooks).at("新建目录", &hooks)?;
     let path = hooks.join(NAME);
     let staged = fsx::stage(&hooks, &mut SCRIPT.as_bytes())?;
     fs::set_permissions(&staged.path, fs::Permissions::from_mode(0o755)).at("设置权限", &staged.path)?;
-    if installed(&path).is_none() && fs::symlink_metadata(&path).is_ok() {
+    let mut note = None;
+    if let Some(text) = installed(&path) {
+        note = keep_changed(&path, &text)?;
+    } else if fs::symlink_metadata(&path).is_ok() {
+        if depends_on_its_name(&path) {
+            return Err(Error::Invalid(format!(
+                "{} 是别的检查，而且会看自己的文件名。让它接在 Satchel 的检查后面运行要改名，可能会失效，所以没有安装",
+                shown(&path)
+            )));
+        }
         let next = hooks.join(NEXT);
         fsx::rename_noreplace(&path, &next).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => Error::Exists(format!(
@@ -71,23 +83,50 @@ pub(crate) fn install(dir: &Path) -> Result<()> {
     }
     fs::rename(&staged.path, &path).at("安装", &path)?;
     staged.placed();
-    Ok(())
+    Ok(note)
 }
 
 /// 去掉我们装的，把原来的检查放回去。不是我们装的不动。
-pub(crate) fn remove(dir: &Path) -> Result<()> {
-    let Some(repo) = git::discover(dir) else { return Ok(()) };
+pub(crate) fn remove(dir: &Path) -> Result<Option<String>> {
+    // 里层仓库的 `.git` 没了之后，找到的会是外层的仓库，那不归它管。
+    let Some(repo) = git::discover(dir).filter(|r| r.top == dir) else { return Ok(None) };
     // 后来改了 core.hooksPath 的，当初装的还在这里。
     let hooks = repo.common.join("hooks");
-    let (path, next) = (hooks.join(NAME), hooks.join(NEXT));
-    if installed(&path).is_none() {
-        return Ok(());
+    let next = hooks.join(NEXT);
+    let mut note = None;
+    for path in [hooks.join(NAME), hooks.join(LEGACY)] {
+        let Some(text) = installed(&path) else { continue };
+        note = keep_changed(&path, &text)?.or(note);
+        if fs::symlink_metadata(&next).is_ok() {
+            fs::rename(&next, &path).at("放回", &path)?;
+        } else if let Err(e) = fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e).at("删除", &path);
+        }
     }
-    if fs::symlink_metadata(&next).is_ok() {
-        fs::rename(&next, &path).at("放回", &path)
-    } else {
-        fs::remove_file(&path).at("删除", &path)
+    Ok(note)
+}
+
+/// 与现在的版本不同，可能是别人往里加了自己的检查：改名留着，不直接丢掉。
+fn keep_changed(path: &Path, text: &str) -> Result<Option<String>> {
+    if text == SCRIPT {
+        return Ok(None);
     }
+    let kept = path.with_file_name(format!("{NAME}.changed-{}", fsx::new_id()));
+    fs::rename(path, &kept).at("改名", path)?;
+    Ok(Some(format!("原来的 {} 内容与 Satchel 装的不同，改名留在 {}", shown(path), shown(&kept))))
+}
+
+/// shell 脚本由我们的脚本带着原来的 `$0` 运行，改名没有影响；其他语言的做不到。
+fn depends_on_its_name(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else { return false };
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text.lines().next().and_then(|l| l.strip_prefix("#!")).unwrap_or_default();
+    let mut words = line.split_whitespace().skip_while(|w| w.ends_with("/env") || *w == "-S");
+    let shell = words.next().and_then(|w| w.rsplit('/').next()).unwrap_or_default();
+    !["sh", "bash", "dash", "ksh"].contains(&shell)
+        && ["$0", "PROGRAM_NAME", "argv[0]", "argv[1]", "basename"].iter().any(|w| text.contains(w))
 }
 
 /// 我们装的脚本的内容；没装或是别人的就没有。

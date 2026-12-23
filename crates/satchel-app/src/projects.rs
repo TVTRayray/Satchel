@@ -419,25 +419,17 @@ fn save(
             (done.project, done.notes)
         }
         None => {
-            // 核心库遇到同名项目会往里追加目录。在“登记项目”里这多半是没注意到已经有了。
             let named = Some(name).filter(|n| !n.is_empty());
-            let taken = named.as_ref().map(|name| ProjectName { client: client.clone(), name: name.clone() });
-            let known = satchel.projects()?.projects;
-            if let Some(taken) = taken.filter(|t| known.iter().any(|p| &p.name == t)) {
-                return Err(Error::Exists(format!(
-                    "“{} / {}”已经登记过，请在列表里编辑它。",
-                    taken.client, taken.name
-                )));
-            }
             (satchel.register(&Registration { client: Some(client), name: named, repos: dirs })?, Vec::new())
         }
     };
     let known = |dir: &PathBuf| editing.is_some_and(|p| p.repos.iter().any(|r| &r.dir == dir));
     for repo in project.repos.iter().filter(|r| hook && !known(&r.dir)) {
-        if !matches!(hook_state(&repo.dir), HookState::NoRepo | HookState::On)
-            && let Err(e) = satchel.set_hook(&repo.dir, true)
-        {
-            notes.push(format!("提交前检查没有装上：{e}"));
+        if !matches!(hook_state(&repo.dir), HookState::NoRepo | HookState::On) {
+            match satchel.set_hook(&repo.dir, true) {
+                Ok(note) => notes.extend(note),
+                Err(e) => notes.push(format!("提交前检查没有装上：{e}")),
+            }
         }
     }
     Ok((project.name, notes))

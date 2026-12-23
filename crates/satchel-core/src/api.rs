@@ -726,6 +726,8 @@ impl Satchel {
         Ok(Projects { projects, broken, hidden_broken })
     }
 
+    /// 登记新项目。已经有的用 [`Satchel::edit_project`] 改，不在这里追加代码目录：没写名称时用的是目录名，
+    /// 两个同名的仓库会不知不觉并成一个项目。
     pub fn register(&self, registration: &Registration) -> Result<Project> {
         let repos: Vec<RepoRef> =
             registration.repos.iter().map(|dir| RepoRef::from_dir(dir, &self.layout)).collect::<Result<_>>()?;
@@ -755,6 +757,13 @@ impl Satchel {
                     printable(&name.to_string())
                 )));
             }
+        }
+        if registry.get(&name).is_some() {
+            return Err(Error::Exists(format!(
+                "“{} / {}”已经登记过。要改它请在列表里编辑；是另一个项目的，请换一个名称",
+                printable(&name.client),
+                printable(&name.name)
+            )));
         }
         let _lock = lock;
         registry.register(&self.layout, &name, repos)

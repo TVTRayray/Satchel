@@ -73,7 +73,11 @@ impl Satchel {
         let mut project = Project { name: name.clone(), repos: kept, registered_at: known.registered_at };
         registry.save(&self.layout, &project)?;
         if to != *name {
-            rename(&self.layout, name, &to)?;
+            if let Err(e) = rename(&self.layout, name, &to) {
+                // 名称没改成，代码目录也不能只改一半。
+                registry.save(&self.layout, known)?;
+                return Err(e);
+            }
             project.name = to;
         }
         let dropped = known.repos.iter().filter(|old| !project.repos.iter().any(|r| r.dir == old.dir));
@@ -105,8 +109,8 @@ impl Satchel {
         self.config.save_permissions(permissions)
     }
 
-    /// 给已登记的代码目录装上或卸掉提交前检查。命令行只能装，不能卸。
-    pub fn set_hook(&self, dir: &Path, on: bool) -> Result<()> {
+    /// 给已登记的代码目录装上或卸掉提交前检查。命令行只能装，不能卸。返回要让用户知道的事。
+    pub fn set_hook(&self, dir: &Path, on: bool) -> Result<Option<String>> {
         if !on {
             self.only_human("去掉提交前检查")?;
         }
@@ -142,8 +146,10 @@ fn not_registered(name: &ProjectName) -> Error {
 }
 
 fn remove_hook(dir: &Path) -> Option<String> {
-    let e = hook::remove(dir).err()?;
-    Some(format!("{} 的提交前检查没能去掉：{e}", shown(dir)))
+    match hook::remove(dir) {
+        Ok(note) => note,
+        Err(e) => Some(format!("{} 的提交前检查没能去掉：{e}", shown(dir))),
+    }
 }
 
 /// 目录里还有东西时删不掉，正好留着。

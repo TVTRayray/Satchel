@@ -447,7 +447,12 @@ impl Shell {
             ProjectsEvent::Hook { dir, on } => {
                 let (dir, on) = (dir.clone(), *on);
                 let said = if on { "提交前检查已装好" } else { "提交前检查已去掉" };
-                self.manage(window, cx, move |s| s.set_hook(&dir, on), move |()| (said.into(), Vec::new()));
+                self.manage(
+                    window,
+                    cx,
+                    move |s| s.set_hook(&dir, on),
+                    move |note| (said.into(), note.into_iter().collect()),
+                );
             }
         }
         cx.notify();
@@ -568,8 +573,19 @@ impl Shell {
         let shell = cx.entity().downgrade();
         let act = move |window: &mut Window, cx: &mut gpui_kit::App| {
             _ = shell.update(cx, |this, cx| {
-                let said = format!("已删除旧目录 {shown}");
-                this.manage(window, cx, move |s| s.delete_old_root(&path), move |()| (said, Vec::new()));
+                this.settings.update(cx, |p, cx| p.deleting(&path, cx));
+                this.attempt(
+                    window,
+                    cx,
+                    move |s| s.delete_old_root(&path),
+                    move |this, result, window, cx| {
+                        match result {
+                            Ok(()) => this.say(format!("已删除旧目录 {shown}"), None, window, cx),
+                            Err(e) => this.fail(format!("没有删完：{e}"), cx),
+                        }
+                        this.settings.update(cx, |p, cx| p.show(cx));
+                    },
+                );
             });
         };
         let delete = Choice::new("ask-delete-root", "永久删除旧目录", act).danger();

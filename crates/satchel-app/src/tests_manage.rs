@@ -70,6 +70,17 @@ async fn projects_are_registered_and_edited(cx: &mut TestAppContext) {
     assert_eq!(f.owner("工具").as_deref(), Some("个人/工具"));
     assert_eq!(hook_state(&repo), HookState::On);
 
+    // 没写名称、目录又同名的，不会悄悄并进已有的项目。
+    let same = f.repo("别处/工具");
+    ui.click(cx, "register").await;
+    ui.fill(cx, "dir", same.to_str().unwrap());
+    ui.press(cx, "enter");
+    ui.click(cx, "form-ok").await;
+    ui.until(cx, |w, _| label(w, "form-problem").contains("“个人 / 工具”已经登记过")).await;
+    ui.press(cx, "escape");
+    ui.until_no_dialog(cx).await;
+    assert_eq!((f.owner("别处/工具"), hook_state(&same)), (None, HookState::Off));
+
     // 已经有的不会悄悄追加；一个目录只能属于一个项目。
     ui.click(cx, "register").await;
     ui.fill(cx, "client", "演示客户");
@@ -314,4 +325,19 @@ async fn new_pages_fit_a_narrow_window(cx: &mut TestAppContext) {
         ui.until(cx, |w, _| w.try_find("file-list").is_some()).await;
     }
     assert_eq!(f.human().trash(&Scope::All).unwrap().entries.len(), 0);
+}
+
+/// 旧目录的记录坏了，不能连累权限开关。
+#[gpui_kit::test]
+async fn a_broken_old_root_list_keeps_the_switches(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.sql", "一");
+    f.write_config();
+    fs::write(f.base.join("store/.old-roots.json"), "坏了").unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.page(cx, "open-settings", "settings-page").await;
+    ui.until(cx, |w, _| w.try_find("old-roots-problem").is_some()).await;
+    ui.click(cx, "perm-view").await;
+    ui.until_says(cx, "已关闭“查看”").await;
+    assert!(!f.config_now().unwrap().permissions.view);
 }

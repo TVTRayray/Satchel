@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 use satchel_core::{Config, Moved, OldRoot, Permissions, Result, expand, printable};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -42,7 +42,8 @@ struct Known {
     config: PathBuf,
     root: PathBuf,
     permissions: Permissions,
-    old: Vec<OldRoot>,
+    /// 读不出来时只影响这一项，开关照样能用。
+    old: Result<Vec<OldRoot>, String>,
 }
 
 pub struct SettingsPage {
@@ -50,6 +51,8 @@ pub struct SettingsPage {
     known: Option<Result<Known, String>>,
     /// 正在写配置，写完重新读过之前不能再点，否则先后两次可能互相盖掉。
     pub saving: bool,
+    /// 正在删除的旧目录。
+    deleting: Option<PathBuf>,
     _load: Task<()>,
 }
 
@@ -78,7 +81,7 @@ fn items(p: &Permissions) -> [Item; 5] {
 
 impl SettingsPage {
     pub fn new(store: Store) -> SettingsPage {
-        SettingsPage { store, known: None, saving: false, _load: Task::ready(()) }
+        SettingsPage { store, known: None, saving: false, deleting: None, _load: Task::ready(()) }
     }
 
     /// 打开这一页，或配置可能有变化时调用。
@@ -88,16 +91,23 @@ impl SettingsPage {
             let read = async move {
                 store.run(|s| {
                     let Config { path, permissions, .. } = s.config().clone();
-                    Ok(Known { config: path, root: s.root().to_owned(), permissions, old: s.old_roots()? })
+                    let old = s.old_roots().map_err(|e| e.to_string());
+                    Ok(Known { config: path, root: s.root().to_owned(), permissions, old })
                 })
             };
             let known = cx.background_executor().spawn(read).await;
             _ = this.update(cx, |this, cx| {
                 this.known = Some(known.map_err(|e| e.to_string()));
                 this.saving = false;
+                this.deleting = None;
                 cx.notify();
             });
         });
+        cx.notify();
+    }
+
+    pub fn deleting(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.deleting = Some(path.to_owned());
         cx.notify();
     }
 
@@ -134,10 +144,16 @@ impl SettingsPage {
     }
 
     fn storage(&self, known: &Known, cx: &mut Context<Self>) -> Div {
-        let old = known.old.iter().enumerate().map(|(i, old)| {
+        let unreadable = known.old.as_ref().err().map(|e| {
+            let text = format!("以前换走的旧目录读不出来：{}", printable(e));
+            div().id("old-roots-problem").test_support().text_color(colors(cx).danger).child(text)
+        });
+        let old = known.old.iter().flatten().enumerate().map(|(i, old)| {
             let path = old.path.clone();
+            let deleting = self.deleting.as_ref() == Some(&path);
+            let state = if deleting { "正在删除……" } else { "还没有删除" };
             let text =
-                format!("旧目录 {}，{} 换走的，还没有删除", printable(&path.display().to_string()), when(old.moved_at));
+                format!("旧目录 {}，{} 换走的，{state}", printable(&path.display().to_string()), when(old.moved_at));
             div()
                 .flex()
                 .flex_wrap()
@@ -146,6 +162,7 @@ impl SettingsPage {
                 .child(div().id(("old-root", i)).aria_label(text.clone()).test_support().min_w_0().child(text))
                 .child(
                     button(("old-root-delete", i), "删除旧目录")
+                        .disabled(self.deleting.is_some())
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::DeleteOldRoot(path.clone())))),
                 )
         });
@@ -169,6 +186,7 @@ impl SettingsPage {
             )
             .child(note(cx).child("旧版本和回收站也在这个目录里，复制整个目录就是一份完整备份。"))
             .children(old)
+            .children(unreadable)
     }
 }
 

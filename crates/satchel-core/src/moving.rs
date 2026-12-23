@@ -123,6 +123,8 @@ impl Satchel {
         let id = fsx::new_id();
         let mut old: OldRoots = fsx::read_json(&from.join(OLD_ROOTS))?.unwrap_or_default();
         old.format = FORMAT;
+        // 换回以前用过的位置时，它就不再是旧目录了。
+        old.roots.retain(|r| r.path != to);
         old.roots.push(OldRoot { path: from.clone(), moved_at, id: id.clone() });
         let tmp = to.join(".tmp");
         made.paths.push(to.join(OLD_ROOTS));
@@ -183,7 +185,7 @@ impl Satchel {
     /// 换掉的、还在磁盘上的旧存放目录。
     pub fn old_roots(&self) -> Result<Vec<OldRoot>> {
         let known: OldRoots = fsx::read_json(&self.layout.root.join(OLD_ROOTS))?.unwrap_or_default();
-        Ok(known.roots.into_iter().filter(|r| r.path.join(MARKER).exists()).collect())
+        Ok(known.roots.into_iter().filter(|r| r.path != self.layout.root && r.path.join(MARKER).exists()).collect())
     }
 
     /// 删除旧存放目录。换走之后又有改动的不删，那些改动只有旧目录里有。
@@ -193,12 +195,15 @@ impl Satchel {
         let refuse = |why: &str| Err(Error::Invalid(format!("{} 没有删除：{why}", shown(path))));
         let list = self.layout.root.join(OLD_ROOTS);
         let mut known: OldRoots = fsx::read_json(&list)?.unwrap_or_default();
+        if path == self.layout.root {
+            return refuse("它是正在用的存放目录");
+        }
         let Some(old) = known.roots.iter().find(|r| r.path == path).cloned() else {
             return refuse("它不在旧目录的记录里");
         };
         let left: Option<MovedRecord> = fsx::read_json(&path.join(MOVED))?;
         if left.is_none_or(|m| m.id != old.id) {
-            return refuse("看不出它是从这里换走的那个目录，请自己检查后删除");
+            return refuse("不能确定它就是换走的那个目录。请先打开它看看里面是什么，再决定要不要自己删除");
         }
         // 中间换过几次，或者移动过目录时，两边可能已经套在一起。
         let real = path.canonicalize().at("打开目录", path)?;
@@ -211,6 +216,11 @@ impl Satchel {
         if let Some(item) = items.iter().find(|i| i.kind != Kind::Dir && i.stat.ctime_ns > limit) {
             let shown = shown(&path.join(&item.rel));
             return refuse(&format!("换走之后 {shown} 又有改动，请先看看要不要留"));
+        }
+        // 只读的目录复制得过来，也要删得掉。
+        for item in items.iter().filter(|i| i.kind == Kind::Dir && i.mode & 0o700 != 0o700) {
+            let abs = path.join(&item.rel);
+            fs::set_permissions(&abs, fs::Permissions::from_mode(0o700)).at("设置权限", &abs)?;
         }
         for item in items.iter().rev() {
             let abs = path.join(&item.rel);

@@ -38,18 +38,20 @@ icons="$data/icons/hicolor"
 record="$data/satchel/installed.sha256"
 targets=("$bin/satchel" "$bin/satchel-app" "$data/applications/satchel.desktop" "$icons/scalable/apps/satchel.svg"
   "$HOME/.agents/skills/satchel/SKILL.md")
-link="$HOME/.claude/skills/satchel" link_to=../../.agents/skills/satchel
+skill="$HOME/.agents/skills/satchel" link="$HOME/.claude/skills/satchel"
 
 hash_of() { sha256sum <"$1" | cut -d' ' -f1; }
 exists() { [[ -e "$1" || -L "$1" ]]; }
 # 是它装的，而且之后没被改过
 ours() { [[ -f "$1" && ! -L "$1" && -f "$record" ]] && grep -qxF -- "$(hash_of "$1")  $1" "$record"; }
-our_link() { [[ -L "$link" && "$(readlink -- "$link")" == "$link_to" ]]; }
+our_link() { [[ -L "$link" && "$(realpath -m -- "$link")" == "$(realpath -m -- "$skill")" ]]; }
+# 两个 skills 目录本来就是同一个，不用再建链接
+same_place() { [[ "$(realpath -m -- "$(dirname "$link")")" == "$(realpath -m -- "$(dirname "$skill")")" ]]; }
 # 有一个不能换，就什么都不装
 check_targets() {
   local t bad=""
   for t in "${targets[@]}"; do ! exists "$t" || ours "$t" || bad="$t"; done
-  ! exists "$link" || our_link || bad="$link"
+  same_place || ! exists "$link" || our_link || bad="$link"
   [[ -z "$bad" ]] || die "$bad 已经存在，不是它装的，或者装好后被改过。没有安装任何东西；请先看看它是什么，移走后再运行"
 }
 
@@ -59,8 +61,8 @@ if ((uninstall)); then
     exists "$t" || continue
     if ours "$t"; then rm -- "$t"; echo "已删除 $t"; else kept=1; echo "没有删除 $t：不是它装的，或者装好后被改过" >&2; fi
   done
-  if our_link; then rm -- "$link"; echo "已删除 $link"; elif exists "$link"; then kept=1; echo "没有删除 $link：不是它装的" >&2; fi
-  rmdir -- "$HOME/.agents/skills/satchel" 2>/dev/null || true
+  if same_place; then :; elif our_link; then rm -- "$link"; echo "已删除 $link"; elif exists "$link"; then kept=1; echo "没有删除 $link：不是它装的" >&2; fi
+  rmdir -- "$skill" 2>/dev/null || true
   [[ ! -d "$icons" ]] || touch -c -- "$icons"
   ((kept == 0)) || exit 1
   rm -f -- "$record"
@@ -74,8 +76,9 @@ trap '[[ -z "$stage" ]] || rm -rf -- "$stage"; rm -f -- "${targets[@]/%/.satchel
 if [[ -z "$built" ]]; then
   # 先看能不能装，免得编译完才发现
   check_targets
-  (cd "$root" && cargo build --release --locked -p satchel-cli -p satchel-app)
-  built="${CARGO_TARGET_DIR:-$root/target}/release"
+  # 写明输出目录，免得设过别的位置时装上这里的旧程序
+  (cd "$root" && cargo build --release --locked --target-dir "$root/target" -p satchel-cli -p satchel-app)
+  built="$root/target/release"
 fi
 for f in satchel satchel-app; do [[ -f "$built/$f" && -x "$built/$f" ]] || die "找不到 $built/$f"; done
 
@@ -101,9 +104,9 @@ for i in "${!targets[@]}"; do
   mv -fT -- "$t.satchel-new" "$t"
   echo "已安装 $t"
 done
-if [[ -d "$HOME/.claude" ]] && ! our_link; then
+if [[ -d "$HOME/.claude" ]] && ! same_place && ! our_link; then
   mkdir -p -- "$(dirname "$link")"
-  ln -s -- "$link_to" "$link"
+  ln -s -- "$skill" "$link"
   echo "已安装 $link"
 fi
 printf '%s' "$lines" >"$record.new"

@@ -192,14 +192,20 @@ fn run(satchel: &Satchel, command: Command) -> Result<Output, Failure> {
             let mut text = format!("已登记 {}", project_text(&project));
             let mut value = project_json(&project);
             if a.pre_commit {
+                let mut notes = Vec::new();
                 for repo in &project.repos {
-                    // 登记已经做成了，说清楚只差这一步。
-                    if let Err(error) = satchel.set_hook(&repo.dir, true) {
-                        return Err(Failure { error, completed: Some(Box::new((text, value))) });
+                    match satchel.set_hook(&repo.dir, true) {
+                        Ok(note) => notes.extend(note),
+                        // 登记已经做成了，说清楚只差这一步。
+                        Err(error) => return Err(Failure { error, completed: Some(Box::new((text, value))) }),
                     }
                 }
                 text.push_str("，提交前检查已装好");
                 value["pre_commit"] = json!(true);
+                if !notes.is_empty() {
+                    text.push_str(&format!("。{}", notes.join("；")));
+                    value["notes"] = json!(notes);
+                }
             }
             Ok(Output::Report(text, value))
         }

@@ -144,21 +144,15 @@ impl Registry {
         self.projects.iter().filter(|p| p.repos.iter().any(&test)).collect()
     }
 
-    /// 登记项目；项目已存在时只追加代码目录。调用方要持有锁，并确认没有读不出来的同名登记。
+    /// 登记新项目。调用方要持有锁，并确认没有同名的登记，包括读不出来的。
     pub fn register(&self, layout: &Layout, name: &ProjectName, repos: Vec<RepoRef>) -> Result<Project> {
         check_name("客户", &name.client)?;
         check_name("项目", &name.name)?;
         self.check_free(name, &repos)?;
-        let mut project = self.get(name).cloned().unwrap_or_else(|| Project {
-            name: name.clone(),
-            repos: Vec::new(),
-            registered_at: Timestamp::now(),
-        });
+        let mut project = Project { name: name.clone(), repos: Vec::new(), registered_at: Timestamp::now() };
         for repo in repos {
-            // 登记时还不是 git 仓库、后来 git init 的，重新登记一次就能补上 git 目录。
-            match project.repos.iter_mut().find(|r| r.same(&repo)) {
-                Some(known) => *known = repo,
-                None => project.repos.push(repo),
+            if !project.repos.iter().any(|r| r.same(&repo)) {
+                project.repos.push(repo);
             }
         }
         self.save(layout, &project)?;

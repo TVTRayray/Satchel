@@ -1241,6 +1241,15 @@ impl Shell {
             Problem::BadRoot(message) | Problem::Busy(message) => body
                 .child(title("存放目录现在不能用"))
                 .child(message.clone())
+                .when(matches!(problem, Problem::BadRoot(_)), |d| {
+                    let config = satchel_core::Config::location().map(|p| p.display().to_string());
+                    d.children(config.ok().map(|path| {
+                        format!(
+                            "如果是你自己把整个目录移到了别处，把配置文件 {} 里的 root 改成新位置。",
+                            printable(&path)
+                        )
+                    }))
+                })
                 .child(div().text_color(c.muted).child("恢复后这里会自动刷新，资料没有被改动。")),
         };
         self.obstacle_page(body.child(retry)).into_any_element()

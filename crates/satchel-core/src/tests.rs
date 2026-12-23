@@ -1704,9 +1704,9 @@ fn broken_trash_and_registration_are_reported() {
     assert_eq!(f.human().overview().unwrap().broken_projects[0].name.to_string(), "甲方/报表");
 }
 
-/// 命令行的限制不影响界面里的人。
+/// 登记只管新项目，人也不会不知不觉把目录并进已有的项目；要加用编辑。
 #[test]
-fn people_can_still_extend_a_registration() {
+fn registering_never_extends_a_project() {
     let f = Fixture::new();
     fs::create_dir(f.dir("more")).unwrap();
     let register = |caller: &Satchel, name: &str| {
@@ -1716,7 +1716,14 @@ fn people_can_still_extend_a_registration() {
     for name in ["报表", SHARED_PROJECT] {
         assert_eq!(code(register(&f.agent(), name)), "permission_denied");
     }
-    assert_eq!(register(&f.human(), "报表").unwrap().repos.len(), 2);
+    assert_eq!(code(register(&f.human(), "报表")), "already_exists");
+    // 没写名称时用目录名，同样不能并进同名的项目。
+    fs::create_dir_all(f.dir("另一处/more")).unwrap();
+    let unnamed = |dir: &str| Registration { client: None, name: None, repos: vec![f.dir(dir)] };
+    f.human().register(&unnamed("另一处/more")).unwrap();
+    assert_eq!(code(f.human().register(&unnamed("more"))), "already_exists");
+    let name: ProjectName = "甲方/报表".parse().unwrap();
+    f.human().edit_project(&name, &name, &[f.dir("code"), f.dir("more")]).unwrap();
     let here = f.open(Caller::agent("Claude").unwrap(), Some(&f.dir("more"))).unwrap();
     assert!(here.list(&Filter::default()).is_ok());
     // 登记文件丢了、资料还在：只有用户能重新登记。
