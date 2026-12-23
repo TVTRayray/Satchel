@@ -70,7 +70,7 @@ impl Fixture {
         self.agent().add(Input::Reader(&mut content.as_bytes()), &new).unwrap().file
     }
 
-    fn window(&self, cx: &mut TestAppContext, width: f32) -> Ui {
+    fn store(&self) -> Store {
         let (config, index) = (self.config.clone(), self.base.join("index"));
         let missing = self.base.join("config/config.toml");
         let open = move || match config.lock().unwrap().clone() {
@@ -78,7 +78,11 @@ impl Fixture {
             None => Err(Error::ConfigMissing(missing.clone())),
         };
         // 文件系统通知来自别的线程，时机不定；这里不接它，由测试自己发信号。真实的通知在 store.rs 里测。
-        let store = Store::new(open, async_channel::bounded(1).0);
+        Store::new(open, async_channel::bounded(1).0)
+    }
+
+    fn window(&self, cx: &mut TestAppContext, width: f32) -> Ui {
+        let store = self.store();
         cx.update(|cx| {
             gpui_kit::init(cx);
             actions::bind(cx);
@@ -1426,4 +1430,22 @@ async fn shortcuts_survive_vanishing_controls(cx: &mut TestAppContext) {
         ui.until(cx, |w, _| w.try_find("trash-page").is_none() && row(w, "a.sql").is_some()).await;
         opens_form(cx).await;
     }
+}
+
+/// 给外部软件看的旧版本是只读的副本，再打开一次也不出错。
+#[test]
+fn exported_versions_are_private_copies() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let a = f.add("a.sql", "一");
+    f.agent().write(&history::target(&a), Input::Reader(&mut "二".as_bytes())).unwrap();
+    let store = f.store();
+    for _ in 0..2 {
+        let path = store.export(&a, 1).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "一");
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o400, 0o700));
+        assert!(!path.starts_with(&f.base));
+    }
+    fs::remove_dir_all(store.export(&a, 1).unwrap().parent().unwrap()).unwrap();
 }
