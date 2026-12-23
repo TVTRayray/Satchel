@@ -590,6 +590,67 @@ fn an_unwritable_task_does_not_stop_the_others() {
     assert_eq!((f.agent().locate(&target("a.md")).unwrap().id, f.versions("a.md").len()), (id, 2));
 }
 
+/// 报了失败就不能已经改了文件，不然 agent 会重试或者以为没做成。
+#[test]
+fn a_failed_command_leaves_an_unwritable_task_alone() {
+    let f = Fixture::new();
+    f.add("a.md", "一");
+    f.add("旧.md", "旧");
+    let trashed = f.agent().delete(&target("旧.md")).unwrap().trash_id;
+    let elsewhere = NewFile { name: Some("别处.md".into()), ..NewFile::default() };
+    f.agent().add(Input::Reader(&mut "别处".as_bytes()), &elsewhere).unwrap();
+    // 用途目录仍然可写，只有记录写不进去。
+    fs::set_permissions(f.disk(""), fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = fs::write(f.disk("probe"), "").is_ok();
+    let agent = f.agent();
+    let new = NewFile { task: Some("日报".into()), name: Some("新.md".into()), ..NewFile::default() };
+    let rename = Destination { name: Some("改名.md".into()), ..Destination::default() };
+    let into = Destination { task: Some("日报".into()), ..Destination::default() };
+    let failed = [
+        agent.add(Input::Reader(&mut "新".as_bytes()), &new).err(),
+        agent.write(&target("a.md"), Input::Reader(&mut "二".as_bytes())).err(),
+        agent.relocate(&target("a.md"), &rename).err(),
+        agent.relocate(&target("别处.md"), &into).err(),
+        agent.delete(&target("a.md")).err(),
+        agent.restore(&trashed, None).err(),
+    ];
+    let names = f.names();
+    let content = f.content("a.md", None);
+    let bin = f.agent().trash(&Scope::Current).unwrap().entries.len();
+    fs::set_permissions(f.disk(""), fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        return; // 以 root 运行时没有不可写的目录。
+    }
+    for (i, e) in failed.into_iter().enumerate() {
+        assert!(e.unwrap_or_else(|| panic!("第 {i} 条没有失败")).to_string().contains("没有改动任何文件"), "{i}");
+    }
+    assert_eq!((names, content, bin), (vec!["a.md".into(), "别处.md".into()], "一".into(), 1));
+    assert_eq!(f.versions("a.md").len(), 0);
+}
+
+/// 日志没有基线，移走后被杀、又放不回去时，`.swap` 里的就是唯一一份。
+#[test]
+fn the_only_copy_is_kept_until_it_can_be_put_back() {
+    let f = Fixture::new();
+    f.add("a.log", "原来");
+    hook::disable_exchange();
+    at_step("moved-aside", || panic!("被杀"));
+    killed_at(&f, "moved-aside", |s| {
+        let _ = s.write(&target("a.log"), Input::Reader(&mut "新的".as_bytes()));
+    });
+    let dir = f.disk("日志临时");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let user = f.human();
+    user.overview().unwrap();
+    let told = f.alerts(&user);
+    let back = f.disk("日志临时/a.log").exists();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(back || told.iter().any(|a| a.contains("无法收尾")), "{told:?}");
+    f.names();
+    assert_eq!(f.content("a.log", None), "原来");
+    assert!(swap_is_empty(&f));
+}
+
 #[test]
 fn hand_edited_meta_cannot_point_outside() {
     let f = Fixture::new();

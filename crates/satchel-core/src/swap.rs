@@ -202,7 +202,12 @@ fn finish(layout: &Layout, dir: &Path) -> Result<()> {
         }
         // 原文件已移走、新内容还没放进去：放回原位。
         let abs = layout.locate(&path, true)?;
-        if fsx::rename_noreplace(&aside, &abs).is_err() {
+        if let Err(e) = fsx::rename_noreplace(&aside, &abs) {
+            // 日志和大文件没有基线，这里就是唯一的一份；位置空着却放不回去时先留着，下次再试。
+            let only = !layout.has_object(&record.old.hash, record.old.size);
+            if only && e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e).at("放回", &abs);
+            }
             recover_one(layout, dir, &path, &record, &aside)?;
         }
     }

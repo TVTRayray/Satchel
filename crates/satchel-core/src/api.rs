@@ -1007,6 +1007,7 @@ impl Satchel {
         if fs::symlink_metadata(&abs).is_ok() {
             return Err(self.taken(&path));
         }
+        self.check_writable(&path)?;
         if keeps_versions(&name, staged.size) {
             self.layout.keep_object(&staged)?;
         }
@@ -1058,6 +1059,16 @@ impl Satchel {
         let Some((_, reason)) = session.snap.sealed(&path.task_key()) else { return Ok(()) };
         let why = if self.can_view(&path.project) { reason } else { "请用户在界面里查看原因" };
         Err(Error::Corrupt(format!("任务“{}”暂时不能存入，没有改动任何文件。{why}", printable(&path.task))))
+    }
+
+    /// 先动文件、后写记录，所以动之前要确认记录写得进去：不能报了失败，文件却已经变了。
+    fn check_writable(&self, path: &StorePath) -> Result<()> {
+        if self.layout.writable(&path.task_key()) {
+            return Ok(());
+        }
+        let why =
+            if self.can_view(&path.project) { "任务目录不可写" } else { "请用户在界面里查看原因" };
+        Err(Error::Corrupt(format!("任务“{}”的记录写不进去，没有改动任何文件。{why}", printable(&path.task))))
     }
 
     fn place_new(&self, from: &Path, to: &Path, path: &StorePath) -> Result<()> {
@@ -1128,6 +1139,7 @@ impl Satchel {
         if staged.hash == node.entry.hash {
             return Ok(Changed { file: self.info(&node), changed: false, saved_version: None });
         }
+        self.check_writable(&node.path)?;
         if keeps_versions(node.path.name(), staged.size) {
             self.layout.keep_object(&staged)?;
         }
@@ -1199,9 +1211,11 @@ impl Satchel {
         }
         self.check_sealed(&session, &path)?;
         let from = self.layout.locate(&node.path, false)?;
+        let abs = self.layout.locate(&path, true)?;
+        self.check_writable(&node.path)?;
+        self.check_writable(&path)?;
         // 从日志改成普通文件后开始留版本，要先补一份基线。
         self.ensure_baseline(&node, path.name(), &from)?;
-        let abs = self.layout.locate(&path, true)?;
         self.place_new(&from, &abs, &path)?;
         let node = self.commit(&mut session, Some(&node.path), path, node.entry)?;
         Ok(Changed { file: self.info(&node), changed: true, saved_version: None })
@@ -1234,6 +1248,7 @@ impl Satchel {
         let mut session = self.begin()?;
         let node = self.resolve(&session, Action::Delete, target)?;
         let abs = self.layout.locate(&node.path, false)?;
+        self.check_writable(&node.path)?;
         let record = TrashRecord {
             format: FORMAT,
             path: node.path.to_string(),
@@ -1303,6 +1318,7 @@ impl Satchel {
             entry.id = fsx::new_id();
         }
         let abs = self.layout.locate(&path, true)?;
+        self.check_writable(&path)?;
         if path != item.path {
             self.layout.mark_restoring(item, &path)?;
         }
