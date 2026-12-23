@@ -15,7 +15,7 @@ SQLite 索引在 `$XDG_DATA_HOME/satchel/index/`，可以随时删除，下次�
 
 ## 使用
 
-安装：`packaging/install.sh`。它编译 release 版，装好 `~/.local/bin` 里的两个命令、应用菜单入口和图标；重跑就是升级，`--uninstall` 卸载。
+安装：`packaging/install.sh`。它编译 release 版，装好 `~/.local/bin` 里的两个命令、应用菜单入口、图标，以及给 agent 的 skill（`~/.agents/skills/satchel`，Claude 用软链接）；重跑就是升级，`--uninstall` 卸载。
 不需要 root，不碰配置和存放目录；有不是它装的同名文件时不覆盖。
 
 第一次打开界面时选一个不在任何 git 仓库里的空目录，用来存放资料。权限和存放路径之后都在界面的“设置”里改，
@@ -32,7 +32,7 @@ delete = true
 cross_project = false
 ```
 
-`packaging/skills/satchel` 是给 agent 的 skill，说明什么该存、怎么存。
+`packaging/skills/satchel` 是这个 skill 的原文，说明什么该存、怎么存；改它之后重跑安装脚本。
 
 在代码目录里登记一次，之后在它的任何 worktree 里都能用：
 

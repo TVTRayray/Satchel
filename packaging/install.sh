@@ -5,13 +5,14 @@
 #   packaging/install.sh --uninstall     卸载
 #   packaging/install.sh --built <目录>  不编译，用这个目录里现成的 satchel 和 satchel-app
 #
-# 装四个文件：~/.local/bin 里的两个命令、应用菜单入口和图标。装过什么记在
+# 装五个文件：~/.local/bin 里的两个命令、应用菜单入口、图标，和 ~/.agents/skills 里给 agent 的 skill；
+# 用 Claude Code 的（有 ~/.claude），再给它建一个指向 skill 的软链接。装过什么记在
 # ~/.local/share/satchel/installed.sha256；同名文件不是它装的，或者装好后被改过，就不覆盖也不删除。
 # 不碰配置、存放目录和索引。
 set -euo pipefail
 
 die() { echo "错误：$*" >&2; exit 1; }
-usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$here")"
@@ -35,12 +36,22 @@ bin="$HOME/.local/bin"
 
 icons="$data/icons/hicolor"
 record="$data/satchel/installed.sha256"
-targets=("$bin/satchel" "$bin/satchel-app" "$data/applications/satchel.desktop" "$icons/scalable/apps/satchel.svg")
+targets=("$bin/satchel" "$bin/satchel-app" "$data/applications/satchel.desktop" "$icons/scalable/apps/satchel.svg"
+  "$HOME/.agents/skills/satchel/SKILL.md")
+link="$HOME/.claude/skills/satchel" link_to=../../.agents/skills/satchel
 
 hash_of() { sha256sum <"$1" | cut -d' ' -f1; }
 exists() { [[ -e "$1" || -L "$1" ]]; }
 # 是它装的，而且之后没被改过
 ours() { [[ -f "$1" && ! -L "$1" && -f "$record" ]] && grep -qxF -- "$(hash_of "$1")  $1" "$record"; }
+our_link() { [[ -L "$link" && "$(readlink -- "$link")" == "$link_to" ]]; }
+# 有一个不能换，就什么都不装
+check_targets() {
+  local t bad=""
+  for t in "${targets[@]}"; do ! exists "$t" || ours "$t" || bad="$t"; done
+  ! exists "$link" || our_link || bad="$link"
+  [[ -z "$bad" ]] || die "$bad 已经存在，不是它装的，或者装好后被改过。没有安装任何东西；请先看看它是什么，移走后再运行"
+}
 
 if ((uninstall)); then
   kept=0
@@ -48,6 +59,8 @@ if ((uninstall)); then
     exists "$t" || continue
     if ours "$t"; then rm -- "$t"; echo "已删除 $t"; else kept=1; echo "没有删除 $t：不是它装的，或者装好后被改过" >&2; fi
   done
+  if our_link; then rm -- "$link"; echo "已删除 $link"; elif exists "$link"; then kept=1; echo "没有删除 $link：不是它装的" >&2; fi
+  rmdir -- "$HOME/.agents/skills/satchel" 2>/dev/null || true
   [[ ! -d "$icons" ]] || touch -c -- "$icons"
   ((kept == 0)) || exit 1
   rm -f -- "$record"
@@ -60,25 +73,20 @@ trap '[[ -z "$stage" ]] || rm -rf -- "$stage"; rm -f -- "${targets[@]/%/.satchel
 
 if [[ -z "$built" ]]; then
   # 先看能不能装，免得编译完才发现
-  for t in "${targets[@]}"; do
-    ! exists "$t" || ours "$t" || die "$t 已经存在，不是它装的，或者装好后被改过。没有安装任何东西；请先看看它是什么，移走后再运行"
-  done
+  check_targets
   (cd "$root" && cargo build --release --locked -p satchel-cli -p satchel-app)
   built="${CARGO_TARGET_DIR:-$root/target}/release"
 fi
 for f in satchel satchel-app; do [[ -f "$built/$f" && -x "$built/$f" ]] || die "找不到 $built/$f"; done
 
 stage="$(mktemp -d)"
-sources=("$stage/satchel" "$stage/satchel-app" "$stage/satchel.desktop" "$stage/satchel.svg")
-cp -- "$built/satchel" "$built/satchel-app" "$here/satchel.svg" "$stage"
+sources=("$stage/satchel" "$stage/satchel-app" "$stage/satchel.desktop" "$stage/satchel.svg" "$stage/SKILL.md")
+cp -- "$built/satchel" "$built/satchel-app" "$here/satchel.svg" "$here/skills/satchel/SKILL.md" "$stage"
 while IFS= read -r line; do
   case "$line" in '#'*) ;; Exec=*) printf 'Exec="%s"\n' "$bin/satchel-app" ;; *) printf '%s\n' "$line" ;; esac
 done <"$here/satchel.desktop" >"$stage/satchel.desktop"
 
-for i in "${!targets[@]}"; do
-  t="${targets[i]}"
-  ! exists "$t" || ours "$t" || die "$t 已经存在，不是它装的，或者装好后被改过。没有安装任何东西；请先看看它是什么，移走后再运行"
-done
+check_targets
 lines=""
 for i in "${!targets[@]}"; do lines+="$(hash_of "${sources[i]}")  ${targets[i]}"$'\n'; done
 mkdir -p -- "$(dirname "$record")"
@@ -93,6 +101,11 @@ for i in "${!targets[@]}"; do
   mv -fT -- "$t.satchel-new" "$t"
   echo "已安装 $t"
 done
+if [[ -d "$HOME/.claude" ]] && ! our_link; then
+  mkdir -p -- "$(dirname "$link")"
+  ln -s -- "$link_to" "$link"
+  echo "已安装 $link"
+fi
 printf '%s' "$lines" >"$record.new"
 mv -fT -- "$record.new" "$record"
 # 桌面按这个目录的时间判断图标有没有变
