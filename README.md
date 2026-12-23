@@ -2,7 +2,7 @@
 
 本机工作资料管理软件：按客户、项目、任务统一存放开发过程中的文档和产物，不进代码仓库。Rust + GPUI，面向 Linux / KDE Wayland。
 
-目前有核心库、`satchel` 命令行，和只读的桌面界面（浏览、搜索、预览）。界面里的新增、编辑、删除、回收站和设置还没有做。
+包括核心库、供 agent 使用的 `satchel` 命令行和供人使用的桌面界面。
 
 ## 结构
 
@@ -15,9 +15,11 @@ SQLite 索引在 `$XDG_DATA_HOME/satchel/index/`，可以随时删除，下次�
 
 ## 使用
 
-编译：`cargo build --release`，得到 `target/release/satchel` 和 `target/release/satchel-app`。
+安装：`packaging/install.sh`。它编译 release 版，装好 `~/.local/bin` 里的两个命令、应用菜单入口和图标；重跑就是升级，`--uninstall` 卸载。
+不需要 root，不碰配置和存放目录；有不是它装的同名文件时不覆盖。
 
-先建一个不在任何 git 仓库里的空目录，再新建 `~/.config/satchel/config.toml`：
+第一次打开界面时选一个不在任何 git 仓库里的空目录，用来存放资料。权限和存放路径之后都在界面的“设置”里改，
+它们写在 `~/.config/satchel/config.toml`：
 
 ```toml
 root = "~/satchel"
@@ -29,6 +31,8 @@ edit = true
 delete = true
 cross_project = false
 ```
+
+`packaging/skills/satchel` 是给 agent 的 skill，说明什么该存、怎么存。
 
 在代码目录里登记一次，之后在它的任何 worktree 里都能用：
 
@@ -42,7 +46,7 @@ satchel --help
 
 命令行只能登记新项目，一个项目对应多个仓库时要一次写全（`--repo` 可写多次）；同样的内容再登记一次不会改动什么。
 已有的项目不能再加代码目录，“公共”也不能登记代码目录，否则随便一个目录都能变成别的项目。这只能减少误用，不是安全边界。
-登记界面做好之前，确实要加时由用户修改存放路径里的 `客户/项目/.project.json`，在 `repos` 里加一项 `{ "dir": "/代码目录的绝对路径" }`。
+确实要改时，由用户在界面的“项目登记”里操作。
 
 ## 界面
 
@@ -76,4 +80,5 @@ py = "code"
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+desktop-file-validate packaging/satchel.desktop
 ```
