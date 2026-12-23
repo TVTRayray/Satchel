@@ -453,6 +453,82 @@ async fn slow_wrapping_is_dropped_before_it_repeats(cx: &mut TestAppContext) {
     ui.act(cx, |w, cx| assert!(!wraps(cx) && label(w, "notes").contains("已先关闭自动换行")));
 }
 
+/// 小文件开着换行时，被别人改成大文件，也不能自己去排几十秒。
+#[gpui_kit::test]
+async fn wrapping_is_dropped_when_a_small_file_grows(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let line = "2026-12-22 INFO 虚构日志\n";
+    let file = f.add("长大.log", &line.repeat(10_000));
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "长大.log").await;
+    ui.until_shows(cx, "虚构日志").await;
+    let wraps = |cx: &App| ui.shell.read(cx).preview.read(cx).wraps();
+    ui.act(cx, |w, cx| {
+        assert!(!wraps(cx));
+        w.click("wrap", cx);
+    });
+    ui.until(cx, |_, cx| wraps(cx)).await;
+    // 还是小文件时，更新后照旧换行。
+    fs::write(&file.path, format!("{}小改\n", line.repeat(10_000))).unwrap();
+    ui.refresh(cx);
+    ui.until_shows(cx, "小改").await;
+    ui.act(cx, |_, cx| assert!(wraps(cx)));
+
+    fs::write(&file.path, format!("{}变大了\n", line.repeat(20_000))).unwrap();
+    ui.refresh(cx);
+    ui.until_shows(cx, "变大了").await;
+    ui.act(cx, |w, cx| assert!(!wraps(cx) && label(w, "notes").contains("已先关闭自动换行")));
+}
+
+fn png(width: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(width, 1).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[gpui_kit::test]
+async fn images_in_documents_follow_the_disk(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.add("a.md", "![](%E5%9B%BE%201.png)\n\n![](大图.png)\n\n正文末尾\n");
+    let folder = f.base.join("store/演示客户/报表/日报/工作文档");
+    let (small, large) = (folder.join("图 1.png"), folder.join("大图.png"));
+    fs::write(&small, png(3)).unwrap();
+    fs::write(&large, png(9000)).unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "a.md").await;
+    ui.until_shows(cx, "正文末尾").await;
+    let width = |path: &std::path::Path, cx: &mut App| {
+        ui.shell.read(cx).preview.clone().update(cx, |p, cx| p.inline_width(path, cx))
+    };
+    // `%20` 能认出来；太大的不显示，并说明是哪张。
+    ui.until(cx, |_, cx| width(&small, cx) == Some(3)).await;
+    ui.until(cx, |w, _| label(w, "notes").contains("大图.png")).await;
+    ui.act(cx, |_, cx| assert_eq!(ui.shell.read(cx).preview.read(cx).images(), std::slice::from_ref(&small)));
+
+    // 图片换了内容，文档没动，也要跟着变。
+    fs::write(&small, png(5)).unwrap();
+    fs::write(&large, png(7)).unwrap();
+    ui.refresh(cx);
+    ui.until(cx, |_, cx| width(&small, cx) == Some(5) && width(&large, cx) == Some(7)).await;
+    ui.until(cx, |w, _| w.try_find("notes").is_none()).await;
+}
+
+#[gpui_kit::test]
+async fn unrecognised_text_can_be_decoded_by_hand(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let path = f.add("旧.txt", "占位").path;
+    fs::write(&path, "report 焦率".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
+    let ui = f.window(cx, 1280.);
+    ui.open(cx, "旧.txt").await;
+    ui.until_shows(cx, "选一种编码").await;
+    ui.act(cx, |w, cx| {
+        assert!(w.try_find("encoding").is_some());
+        let preview = ui.shell.read(cx).preview.clone();
+        preview.update(cx, |p, cx| p.set_encoding(Some("UTF-16LE"), w, cx));
+    });
+    ui.until_shows(cx, "report 焦率").await;
+}
+
 /// 正在看的文件没了之后，窄窗口里点“返回”或按 Esc 都能回到列表。
 #[gpui_kit::test]
 async fn a_vanished_file_leaves_a_way_back(cx: &mut TestAppContext) {

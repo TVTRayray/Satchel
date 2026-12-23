@@ -42,6 +42,8 @@ pub enum Content {
     Picture(Picture),
     /// 不能内置预览，附上原因。
     Unavailable(String),
+    /// 自动识别认为不是文本；没有 BOM 的 UTF-16 也会这样，要让用户能自己选编码。
+    NotText,
 }
 
 #[derive(Debug, Default)]
@@ -117,7 +119,7 @@ pub fn load(file: &FileInfo, opened: Opened, options: &Options) -> Result<Conten
         Kind::Csv if opened.size <= CSV_LIMIT && !options.source => load_table(file, opened, options),
         _ => {
             let Some(mut doc) = load_text(file, opened, options)? else {
-                return Ok(Content::Unavailable("内容不是文本，不能在软件里预览。".into()));
+                return Ok(Content::NotText);
             };
             let wanted = kind == Kind::Markdown && !options.source && doc.whole();
             let render = wanted && doc.text.len() <= SMALL_TEXT;
@@ -141,7 +143,7 @@ fn decode(bytes: &[u8], encoding: Option<&str>, cut: bool) -> Option<Text> {
 fn load_table(file: &FileInfo, mut opened: Opened, options: &Options) -> Result<Content, String> {
     let (bytes, _) = opened.bytes().map_err(|e| e.to_string())?;
     let Some(text) = decode(&bytes, options.encoding, false) else {
-        return Ok(Content::Unavailable("内容不是文本，不能在软件里预览。".into()));
+        return Ok(Content::NotText);
     };
     drop(bytes);
     let delimiter = if file.name.to_lowercase().ends_with(".tsv") { b'\t' } else { b',' };
@@ -263,6 +265,7 @@ mod tests {
             Content::Table(_) => panic!("排成了表格"),
             Content::Picture(_) => panic!("是图片"),
             Content::Unavailable(why) => panic!("{why}"),
+            Content::NotText => panic!("没认出是文本"),
         }
     }
 
@@ -346,11 +349,10 @@ mod tests {
 
     #[test]
     fn other_files_show_a_reason() {
-        for (name, bytes) in
-            [("a.pdf", &b"%PDF"[..]), ("a.bin", b"\0\x01\x02"), ("a.png", b"not an image"), ("空.md", b"")]
-        {
+        for (name, bytes) in [("a.pdf", &b"%PDF"[..]), ("a.png", b"not an image"), ("空.md", b"")] {
             assert!(matches!(load_bytes(name, bytes, &auto()), Content::Unavailable(_)), "{name}");
         }
+        assert!(matches!(load_bytes("a.bin", b"\0\x01\x02", &auto()), Content::NotText));
         let html = text(load_bytes("a.html", b"<script>alert(1)</script>", &auto()));
         assert_eq!((html.text.as_str(), html.language), ("<script>alert(1)</script>", "html"));
         // 没有扩展名的文本照样能看。

@@ -15,9 +15,10 @@ use crate::{
     widgets::{Probe as _, blank, button, focus_ring, tab, tool},
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable as _,
-    ImageSource, ImgResourceLoader, KeyContext, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Resource, Role, ScrollEvent, SharedString, SharedUri, Subscription, Task, Window, canvas,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EntityId, EventEmitter, FocusHandle, Focusable as _,
+    ImageCacheError, ImageSource, ImgResourceLoader, KeyContext, ListOffset, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, RenderImage, Resource, Role, ScrollEvent, SharedString, SharedUri, Subscription,
+    Task, Window, canvas,
     component::{
         Icon, Sizable as _, Theme,
         highlighter::HighlightTheme,
@@ -34,22 +35,27 @@ use gpui_kit::{
 use satchel_core::FileInfo;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::Read as _,
     ops::Range,
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 /// 方向键一次滚动多少。
 const LINE: Pixels = px(40.);
+/// 文档里的图片超过这么多像素（约占 64 MB）或边长就不显示：组件会整张解码、整张放进一张纹理。
+const INLINE_PIXELS: u64 = 16 << 20;
+const INLINE_SIDE: u32 = 8192;
 /// 正文超过这个大小时，换行排版要停顿 1 秒以上（每 MB 约 2 秒，组件库只能在界面线程做）：
 /// 打开前先告诉用户；窗口变宽窄或文件更新会触发重排，这时直接关掉。
 const SLOW_WRAP: usize = 400 * 1024;
 const WRAPPING: &str = "内容较大，正在排版，界面会停顿几秒到十几秒……";
 const WRAP_CLOSED: &str = "内容较大，窗口宽度或文件变了以后要重新排版，已先关闭自动换行。需要时再打开。";
+
+const WRAP_GONE: &str = "内容太大，已关闭自动换行。";
 
 pub enum PreviewEvent {
     /// 窄窗口里返回列表。
@@ -66,7 +72,15 @@ enum View {
     Failed(String),
 }
 
-type Images = Arc<Mutex<HashSet<Arc<Path>>>>;
+type Images = Arc<Mutex<BTreeMap<Arc<Path>, Inline>>>;
+
+/// 文档里用到的一张图片。
+struct Inline {
+    /// 修改时间和大小，变了就要重新读。
+    stamp: (SystemTime, u64),
+    /// 太大，不在文档里显示。
+    huge: bool,
+}
 
 struct MarkdownView {
     state: Entity<TextViewState>,
@@ -99,12 +113,16 @@ pub struct Preview {
     /// 用户手动选的；没选过时按大小决定。
     wrap: Option<bool>,
     wrap_note: Option<&'static str>,
+    /// 用户刚点开了换行，等着按现在的内容排一遍。
+    wrap_asked: bool,
     /// 大文本开着自动换行时的窗口宽度。
     wrapped_at: Option<Pixels>,
     show_info: bool,
     copied: bool,
     view: View,
     encoding: &'static str,
+    /// 认不出编码，要让用户能自己选。
+    undecided: bool,
     text_len: usize,
     notes: Vec<String>,
     /// 外部打开失败等，显示到换文件为止。
@@ -142,11 +160,13 @@ impl Preview {
             options: Options::default(),
             wrap: None,
             wrap_note: None,
+            wrap_asked: false,
             wrapped_at: None,
             show_info: false,
             copied: false,
             view: View::Loading,
             encoding: "",
+            undecided: false,
             text_len: 0,
             notes: Vec::new(),
             problem: None,
@@ -200,6 +220,7 @@ impl Preview {
         self.options = Options::default();
         self.wrap = None;
         self.wrap_note = None;
+        self.wrap_asked = false;
         self.wrapped_at = None;
         self.problem = None;
         self.copied = false;
@@ -269,6 +290,7 @@ impl Preview {
         self.current = 0;
         self.notes.clear();
         self.encoding = "";
+        self.undecided = false;
         self.text_len = 0;
         self.drag = None;
         self.generation += 1;
@@ -318,6 +340,7 @@ impl Preview {
             (Ok(content), old) => self.build(content, old, keep, window, cx),
         };
         self.generation = generation;
+        self.wrap_asked = false;
         trace::ready(&self.notes);
         // 内容换了一种控件时，焦点跟过去，不然键盘就没反应了。
         if focused {
@@ -337,13 +360,9 @@ impl Preview {
         match view {
             View::Picture(picture) => picture.borrow_mut().release(window),
             View::Markdown(md) => {
-                let paths = std::mem::take(&mut *md.images.lock().unwrap());
-                for path in paths {
-                    let resource = Resource::Path(path);
-                    if let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(&resource) {
-                        _ = window.drop_image(image);
-                    }
-                    cx.remove_asset::<ImgResourceLoader>(&resource);
+                let images = std::mem::take(&mut *md.images.lock().unwrap());
+                for (path, _) in images.into_iter().filter(|(_, image)| !image.huge) {
+                    drop_inline(path, window, cx);
                 }
             }
             View::Text(_) | View::Table(_) => {}
@@ -355,6 +374,7 @@ impl Preview {
     fn build(&mut self, content: Content, old: View, keep: bool, window: &mut Window, cx: &mut Context<Self>) -> View {
         self.notes.clear();
         self.encoding = "";
+        self.undecided = false;
         self.text_len = 0;
         match content {
             Content::Text(doc) => {
@@ -365,9 +385,11 @@ impl Preview {
                 self.release(old, window, cx);
                 self.describe(&doc);
                 let slow = self.text_len > SLOW_WRAP;
-                if self.wrapped_at.take().is_some() && slow {
+                // 只有刚点开的那一次才排；文件更新后（包括从小变大）都不能自己停顿几十秒。
+                let agreed = self.wrap_asked && self.can_wrap();
+                if slow && self.wraps() && !agreed {
                     self.wrap = Some(false);
-                    self.wrap_note = Some(WRAP_CLOSED);
+                    self.wrap_note = Some(if self.can_wrap() { WRAP_CLOSED } else { WRAP_GONE });
                 }
                 let wrap = self.wraps();
                 self.wrapped_at = (wrap && slow).then(|| window.viewport_size().width);
@@ -398,6 +420,8 @@ impl Preview {
                     View::Markdown(old) if keep => {
                         let top = old.state.read(cx).list_state().logical_scroll_top();
                         old.state.update(cx, |s, cx| s.set_text(&text, cx));
+                        // 新内容不一定还引用它们，说明要重新算。
+                        old.images.lock().unwrap().retain(|_, image| !image.huge);
                         (old.state, old.images, Some(top))
                     }
                     old => {
@@ -444,6 +468,11 @@ impl Preview {
                 self.release(old, window, cx);
                 View::Unavailable(reason)
             }
+            Content::NotText => {
+                self.release(old, window, cx);
+                self.undecided = true;
+                View::Unavailable("内容不像文本。如果它是文本，可以在上面选一种编码。".into())
+            }
         }
     }
 
@@ -457,9 +486,15 @@ impl Preview {
         self.wrap.unwrap_or(self.text_len <= SMALL_TEXT)
     }
 
+    /// 每 MB 要排约 2 秒，太大的内容一点就会卡住几十秒，不提供。
+    fn can_wrap(&self) -> bool {
+        self.text_len <= load::TEXT_LIMIT as usize
+    }
+
     fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.wraps();
         self.wrap = Some(on);
+        self.wrap_asked = on;
         self.wrap_note = None;
         self.wrapped_at = None;
         let View::Text(editor) = &self.view else { return };
@@ -536,9 +571,19 @@ impl Preview {
     #[cfg(test)]
     pub fn images(&self) -> Vec<std::path::PathBuf> {
         let View::Markdown(md) = &self.view else { return Vec::new() };
-        let mut all: Vec<_> = md.images.lock().unwrap().iter().map(|p| p.to_path_buf()).collect();
-        all.sort();
-        all
+        let images = md.images.lock().unwrap();
+        images.iter().filter(|(_, image)| !image.huge).map(|(path, _)| path.to_path_buf()).collect()
+    }
+
+    /// 文档里这张图现在显示的宽度，单位是图片像素；还没读完时为空。
+    #[cfg(test)]
+    pub fn inline_width(&self, path: &Path, cx: &mut App) -> Option<i32> {
+        let View::Markdown(md) = &self.view else { return None };
+        if !md.images.lock().unwrap().contains_key(path) {
+            return None;
+        }
+        let image = cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.into()))?.ok()?;
+        Some(image.size(0).width.0)
     }
 
     // ---- 查找 ----
@@ -750,8 +795,6 @@ impl Preview {
             Kind::Csv => file.size <= load::CSV_LIMIT,
             _ => false,
         };
-        // 每 MB 要排约 2 秒，这么大的内容一点就会卡住几十秒。
-        let can_wrap = self.text_len <= load::TEXT_LIMIT as usize;
         let this = cx.entity().downgrade();
         div()
             .flex()
@@ -783,10 +826,10 @@ impl Preview {
                     .flex_wrap()
                     .ml_auto()
                     .gap(px(4.))
-                    .when(shown && !self.encoding.is_empty(), |d| {
+                    .when(shown && (self.undecided || !self.encoding.is_empty()), |d| {
                         let chosen = self.options.encoding;
                         d.child(
-                            tool("encoding", self.encoding, None)
+                            tool("encoding", if self.undecided { "选择编码" } else { self.encoding }, None)
                                 .tooltip("文字编码")
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |menu, _, _| {
@@ -811,7 +854,7 @@ impl Preview {
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_source(window, cx))),
                         )
                     })
-                    .when(text && can_wrap, |d| {
+                    .when(text && self.can_wrap(), |d| {
                         d.child(
                             tool("wrap", "自动换行", Some(self.wraps()))
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx))),
@@ -871,7 +914,8 @@ impl Preview {
     fn strip(&self, cx: &App) -> Option<impl IntoElement> {
         let c = colors(cx);
         let wrapping = self.wrap_note.map(str::to_owned);
-        let notes: Vec<String> = self.notes.iter().cloned().chain(wrapping).collect();
+        let huge = if let View::Markdown(md) = &self.view { huge_note(&md.images) } else { None };
+        let notes: Vec<String> = self.notes.iter().cloned().chain(wrapping).chain(huge).collect();
         if notes.is_empty() && self.problem.is_none() {
             return None;
         }
@@ -913,7 +957,8 @@ impl Preview {
         }
     }
 
-    fn markdown(&self, md: &MarkdownView, file: &FileInfo, cx: &App) -> impl IntoElement {
+    fn markdown(&self, md: &MarkdownView, file: &FileInfo, cx: &Context<Self>) -> impl IntoElement {
+        let this = cx.entity_id();
         let c = colors(cx);
         let (root, file) = (self.root.clone(), file.clone());
         let images = md.images.clone();
@@ -944,7 +989,7 @@ impl Preview {
                 .scrollable(true)
                 .selectable(true)
                 .style(style)
-                .image_source(move |uri| image_source(&root, &file, uri, &images))
+                .image_source(move |uri| image_source(&root, &file, uri, &images, this))
                 .on_link_click(|url, _, _, cx| {
                     // 文档可能来自别处，只放行网页和邮件链接。
                     if ["http://", "https://", "mailto:"].iter().any(|s| url.starts_with(s)) {
@@ -1189,17 +1234,92 @@ fn settle_sideways(forward: bool, cx: &mut Context<EditorState>) {
 }
 
 /// 文档里的图片：只认同一个项目里的相对路径，不下载网络图片。
-fn image_source(root: &Path, file: &FileInfo, uri: &SharedUri, shown: &Images) -> ImageSource {
+fn image_source(root: &Path, file: &FileInfo, uri: &SharedUri, images: &Images, this: EntityId) -> ImageSource {
     let uri: &str = uri.as_ref();
     let local = !uri.contains("://") && !uri.starts_with("data:");
-    match local.then(|| file.linked(root, uri)).flatten().filter(|path| is_bitmap(path)) {
-        Some(path) => {
-            let path: Arc<Path> = path.into();
-            shown.lock().unwrap().insert(path.clone());
-            ImageSource::from(path)
+    // 很多编辑器把空格和中文写成 `%20` 这样；先解码，再检查在不在项目里。
+    let linked = || percent_decode(uri).and_then(|uri| file.linked(root, &uri)).or_else(|| file.linked(root, uri));
+    let Some(path) = local.then(linked).flatten().filter(|path| is_bitmap(path)) else {
+        return ImageSource::from(Path::new("").to_owned());
+    };
+    let (path, images): (Arc<Path>, _) = (path.into(), images.clone());
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        let Ok(stamp) = std::fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))) else {
+            return missing(window, cx);
+        };
+        let mut known = images.lock().unwrap();
+        let old = known.get(&path).map(|image| (image.stamp == stamp, image.huge));
+        let huge = match old {
+            Some((true, huge)) => huge,
+            _ => {
+                // 图片换了内容，解码结果和纹理都是旧的。
+                if let Some((_, false)) = old {
+                    drop_inline(path.clone(), window, cx);
+                }
+                let huge = dimensions(&path)
+                    .is_some_and(|(w, h)| w.max(h) > INLINE_SIDE || u64::from(w) * u64::from(h) > INLINE_PIXELS);
+                known.insert(path.clone(), Inline { stamp, huge });
+                if huge || old.is_some_and(|(_, huge)| huge) {
+                    // 这一帧的说明已经排好了，下一帧再更新。
+                    window.on_next_frame(move |_, cx| cx.notify(this));
+                }
+                huge
+            }
+        };
+        if huge {
+            missing(window, cx)
+        } else {
+            window.use_asset::<ImgResourceLoader>(&Resource::Path(path.clone()), cx)
         }
-        None => ImageSource::from(Path::new("").to_owned()),
+    }))
+}
+
+type Loaded = Option<Result<Arc<RenderImage>, ImageCacheError>>;
+
+/// 显示成缺图片的样子。
+fn missing(window: &mut Window, cx: &mut App) -> Loaded {
+    window.use_asset::<ImgResourceLoader>(&Resource::Path(Path::new("").into()), cx)
+}
+
+/// GPUI 不会自己释放图片：解码结果留在资源缓存里，纹理留在显存里。
+fn drop_inline(path: Arc<Path>, window: &mut Window, cx: &mut App) {
+    let resource = Resource::Path(path);
+    if let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(&resource) {
+        _ = window.drop_image(image);
     }
+    cx.remove_asset::<ImgResourceLoader>(&resource);
+}
+
+fn huge_note(images: &Images) -> Option<String> {
+    let images = images.lock().unwrap();
+    let huge = images.iter().filter(|(_, image)| image.huge);
+    let names: Vec<_> = huge.filter_map(|(path, _)| path.file_name()?.to_str()).collect();
+    (!names.is_empty()).then(|| format!("有图片太大，没有在文档里显示，请在列表里单独打开：{}。", names.join("、")))
+}
+
+/// 只看文件头，不解码。
+fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+/// 解开 `%20` 这类写法；没有这种写法，或解出来不是 UTF-8 时返回 `None`。
+fn percent_decode(uri: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(uri.len());
+    let mut rest = uri.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let hex = |b: &u8| char::from(*b).to_digit(16);
+        (out, rest) = match (first, tail) {
+            (b'%', [a, b, tail @ ..]) if hex(a).is_some() && hex(b).is_some() => {
+                out.push((hex(a)? * 16 + hex(b)?) as u8);
+                (out, tail)
+            }
+            _ => {
+                out.push(*first);
+                (out, tail)
+            }
+        };
+    }
+    String::from_utf8(out).ok().filter(|decoded| decoded != uri && !decoded.contains('\0'))
 }
 
 /// GPUI 把认不出格式的都当 SVG，而 SVG 可以再引用磁盘上任意位置的图片，所以只看内容、不看扩展名，只放行位图。
