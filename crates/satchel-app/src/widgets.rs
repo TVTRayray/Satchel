@@ -92,6 +92,11 @@ pub fn tab(
         .child(label)
 }
 
+/// 整页的标题。
+pub fn heading(text: impl Into<SharedString>) -> gpui_kit::Div {
+    div().text_size(px(18.)).line_height(px(24.)).font_weight(bold()).child(text.into())
+}
+
 /// 空的时候居中显示的说明。
 pub fn blank(title: impl Into<SharedString>, hint: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
     div()

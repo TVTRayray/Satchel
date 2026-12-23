@@ -6,6 +6,8 @@ use crate::{
     changes::{Changes, Reveal},
     listing::{Finder, Listing, NavItem, Period, Place, Query, nav_items},
     preview::Preview,
+    projects::ProjectsPage,
+    settings::{RootEvent, RootForm, SettingsPage},
     store::{Loaded, Problem, Store},
     theme::{self, bold, colors, note},
     trace,
@@ -57,6 +59,15 @@ pub struct Gone {
     why: String,
 }
 
+/// 中间显示什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Files,
+    Trash,
+    Projects,
+    Settings,
+}
+
 pub struct Shell {
     pub store: Store,
     changed: async_channel::Sender<()>,
@@ -74,8 +85,11 @@ pub struct Shell {
     pub gone: Option<Gone>,
     pub preview: Entity<Preview>,
     pub trash: Entity<TrashPage>,
-    /// 显示回收站，而不是文件列表。
-    pub trash_open: bool,
+    pub projects: Entity<ProjectsPage>,
+    pub settings: Entity<SettingsPage>,
+    /// 第一次使用时选存放目录。
+    setup: Option<Entity<RootForm>>,
+    pub page: Page,
     pub changes: Changes,
 
     /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
@@ -116,6 +130,8 @@ impl Shell {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名和正文"));
         let preview = cx.new(|cx| Preview::new(store.clone(), window, cx));
         let trash = cx.new(|_| TrashPage::new(store.clone()));
+        let projects = cx.new(|_| ProjectsPage::new());
+        let settings = cx.new(|_| SettingsPage::new(store.clone()));
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true)
@@ -129,6 +145,8 @@ impl Shell {
             cx.subscribe_in(&preview, window, |this, _, event, window, cx| this.preview_event(event, window, cx)),
             cx.on_focus_lost(window, Self::regain_focus),
             cx.subscribe_in(&trash, window, |this, _, event, window, cx| this.trash_event(event, window, cx)),
+            cx.subscribe_in(&projects, window, |this, _, event, window, cx| this.projects_event(event, window, cx)),
+            cx.subscribe_in(&settings, window, |this, _, event, window, cx| this.settings_event(event, window, cx)),
             cx.observe_window_appearance(window, |_, window, cx| theme::follow_system(window, cx)),
             // 切回窗口时补看一眼，网络盘等监视不到的变化也能赶上。
             cx.observe_window_activation(window, |this, window, _| {
@@ -152,7 +170,10 @@ impl Shell {
             gone: None,
             preview,
             trash,
-            trash_open: false,
+            projects,
+            settings,
+            setup: None,
+            page: Page::Files,
             changes: Changes::default(),
             once: Vec::new(),
             lasting: Vec::new(),
@@ -231,6 +252,7 @@ impl Shell {
             // 已经有内容时，一时的错误不必把内容撤下。
             Err(Problem::Busy(message)) => self.trouble = Some(message),
             Err(problem) => {
+                self.prepare_setup(&problem, window, cx);
                 // 目录都不可用了，继续显示旧内容会让人误以为还在。
                 self.problem = Some(problem);
                 self.overview = None;
@@ -244,6 +266,7 @@ impl Shell {
     fn accept(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         let Loaded { overview, open_with, live } = loaded;
         self.problem = None;
+        self.setup = None;
         self.live = live;
         self.collect_notices(&overview);
         let overview = Rc::new(overview);
@@ -251,9 +274,7 @@ impl Shell {
         self.listing.query.place.settle(&overview);
         self.rebuild(cx);
         self.preview.update(cx, |p, cx| p.configure(&overview.root, open_with, cx));
-        if self.trash_open {
-            self.trash.update(cx, |t, cx| t.show(overview.clone(), cx));
-        }
+        self.fill_page(cx);
         self.reveal(&overview, window, cx);
 
         // 读不了的任务修好、或移动完成之后，接着看原来那个文件。
@@ -288,6 +309,31 @@ impl Shell {
         self.search_again(cx);
     }
 
+    /// 除了文件列表，其他页面打开时、资料或配置有变化时都重新取一遍内容。
+    pub fn fill_page(&mut self, cx: &mut Context<Self>) {
+        let Some(overview) = self.overview.clone() else { return };
+        match self.page {
+            Page::Files => {}
+            Page::Trash => self.trash.update(cx, |p, cx| p.show(overview, cx)),
+            Page::Projects => self.projects.update(cx, |p, cx| p.show(overview, cx)),
+            Page::Settings => self.settings.update(cx, |p, cx| p.show(cx)),
+        }
+    }
+
+    /// 还没有配置时准备好表单。已经在填的不换掉。
+    fn prepare_setup(&mut self, problem: &Problem, window: &mut Window, cx: &mut Context<Self>) {
+        let Problem::NotConfigured(path) = problem else {
+            self.setup = None;
+            return;
+        };
+        if self.setup.is_none() {
+            let form = cx.new(|cx| RootForm::new(self.store.clone(), Some(path.clone()), window, cx));
+            cx.subscribe(&form, |this, _, _: &RootEvent, _| this.request_refresh()).detach();
+            window.focus(&form.focus_handle(cx), cx);
+            self.setup = Some(form);
+        }
+    }
+
     fn search_again(&mut self, cx: &mut Context<Self>) {
         if self.finder.active() {
             self.request_search(cx);
@@ -303,7 +349,7 @@ impl Shell {
             return;
         };
         let Reveal { edit, .. } = reveal;
-        self.trash_open = false;
+        self.page = Page::Files;
         if !self.listing.query.filter().accepts(file) {
             self.listing.query = Query { place: Place::of(file), ..Query::default() };
             self.rebuild(cx);
@@ -393,7 +439,8 @@ impl Shell {
     }
 
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.trash_open) {
+        if self.page != Page::Files {
+            self.page = Page::Files;
             cx.notify();
         }
         if self.listing.query.place != place {
@@ -472,7 +519,7 @@ impl Shell {
     // ---- 搜索 ----
 
     fn typed(&mut self, cx: &mut Context<Self>) {
-        self.trash_open = false;
+        self.page = Page::Files;
         let text = self.input.read(cx).value();
         self.finder.terms = text.split_whitespace().map(str::to_owned).collect();
         if self.finder.active() {
@@ -549,7 +596,7 @@ impl Shell {
             return;
         }
         let alone = window.viewport_size().width <= NARROW && self.detail_open;
-        if alone && !self.trash_open && self.gone.is_none() && self.problem.is_none() {
+        if alone && self.page == Page::Files && self.gone.is_none() && self.problem.is_none() {
             self.preview.update(cx, |p, cx| p.focus_body(window, cx));
         } else {
             window.focus(&self.list_focus, cx);
@@ -562,12 +609,12 @@ impl Shell {
         window.focus(&self.list_focus, cx);
     }
 
-    /// Esc 依次关闭：目录、回收站、查找条、编辑、搜索、详情。
+    /// Esc 依次关闭：目录、回收站等页面、查找条、编辑、搜索、详情。
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav_open {
             self.nav_open = false;
-        } else if self.trash_open {
-            self.trash_open = false;
+        } else if self.page != Page::Files {
+            self.page = Page::Files;
             window.focus(&self.list_focus, cx);
         } else if self.preview.update(cx, |p, cx| p.close_find(window, cx)) {
         } else if self.preview.read(cx).editing() {
@@ -688,7 +735,7 @@ impl Shell {
         let here = &self.listing.query.place;
         let height = if floating { px(40.) } else { px(28.) };
         let items = self.nav.iter().enumerate().map(|(i, item)| {
-            let on = &item.place == here && !self.trash_open;
+            let on = &item.place == here && self.page == Page::Files;
             let place = item.place.clone();
             let client = matches!(item.place, Place::Client(_));
             div()
@@ -747,35 +794,48 @@ impl Shell {
                 this.enter_list(w, cx);
             }))
             .children(items);
-        let trash = self.overview.as_ref().map_or(0, |o| o.trash.len());
+        let count = |n: fn(&Overview) -> usize| self.overview.as_ref().map(|o| n(o));
+        let pages = [
+            (Page::Projects, "open-projects", "项目登记", IconName::FolderGit2, count(|o| o.projects.len())),
+            (Page::Trash, "open-trash", "回收站", IconName::Trash, count(|o| o.trash.len())),
+            (Page::Settings, "open-settings", "设置", IconName::Settings, None),
+        ];
         let frame = focus_frame(cx);
-        let trash = div()
-            .id("open-trash")
-            .role(Role::Button)
-            .aria_label("回收站")
-            .test_support()
-            .tab_index(0)
-            .focus_visible(|s| s.shadow(frame))
-            .relative()
+        let pages = pages.into_iter().map(|(page, id, label, mark, count)| {
+            let frame = frame.clone();
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .test_support()
+                .tab_index(0)
+                .focus_visible(|s| s.shadow(frame))
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(36.))
+                .px(px(12.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c.hover))
+                .when(self.page == page, |d| d.bg(c.selected).child(marker(cx)))
+                .child(icon(mark, cx))
+                .child(div().flex_1().child(label))
+                .children(count.map(|n| note(cx).child(n.to_string())))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
+        });
+        let pages = div()
             .flex_none()
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(40.))
-            .px(px(12.))
+            .flex_col()
+            .py(px(4.))
             .border_t_1()
             .border_r_1()
             .border_color(c.line)
             .bg(c.band)
-            .cursor_pointer()
-            .hover(|s| s.bg(c.hover))
-            .when(self.trash_open, |d| d.bg(c.selected).child(marker(cx)))
-            .child(icon(IconName::Trash, cx))
-            .child(div().flex_1().child("回收站"))
-            .child(note(cx).child(trash.to_string()))
-            .on_click(cx.listener(|this, _, window, cx| this.open_trash(window, cx)));
+            .children(pages);
         let tree = div().relative().flex_1().min_h_0().child(nav).child(focus_ring(&self.nav_focus));
-        div().size_full().flex().flex_col().child(tree).child(trash)
+        div().size_full().flex().flex_col().child(tree).child(pages)
     }
 
     fn list(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1092,8 +1152,14 @@ impl Shell {
                 })),
             )
         } else if no_projects {
-            blank("还没有登记项目", "在代码目录里运行下面的命令，登记后这里会自动出现：", cx)
+            blank("还没有登记项目", "先登记项目，再存入它的资料。也可以在代码目录里用命令行登记：", cx)
                 .child(command("satchel project register --client 客户名 --name 项目名", cx))
+                .child(
+                    button("first-project", "登记项目")
+                        .primary()
+                        .mt(px(8.))
+                        .on_click(cx.listener(|this, _, window, cx| this.register(None, window, cx))),
+                )
         } else {
             blank("这里还没有文件", "把文件拖进窗口，或点上方“新增”。也可以用命令行存入：", cx)
                 .child(command("satchel add 文件路径", cx))
@@ -1147,21 +1213,21 @@ impl Shell {
             })
     }
 
-    fn obstacle(&self, problem: &Problem, cx: &mut Context<Self>) -> impl IntoElement {
+    fn obstacle(&self, problem: &Problem, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let body = div().max_w(px(720.)).flex().flex_col().gap(px(12.)).items_start();
         let title = |t: &'static str| div().text_size(px(22.)).font_weight(bold()).child(t);
         let retry = button("retry", "重新检查").on_click(cx.listener(|this, _, _, _| this.request_refresh()));
         let body = match problem {
             Problem::NotConfigured(path) => {
-                let example = "root = \"~/satchel\"";
                 let path = printable(&path.display().to_string());
-                body.child(title("还没有设置存放目录"))
-                    .child("Satchel 要知道把资料放在哪里。照下面两步做，完成后这里会自动刷新。")
-                    .child("1. 建一个空目录，不要放在任何 git 仓库里。例如：")
+                let form = body
+                    .child(title("还没有设置存放目录"))
+                    .child("Satchel 要知道把资料放在哪里。先建一个空目录，例如：")
                     .child(command("mkdir -p ~/satchel", cx))
-                    .child(format!("2. 新建配置文件 {path}，写入："))
-                    .child(command(example, cx))
+                    .children(self.setup.clone())
+                    .child(note(cx).child(format!("选好后会写进配置文件 {path}，以后可以在“设置”里更换。")));
+                return self.obstacle_page(form).into_any_element();
             }
             Problem::BadConfig(message) => body
                 .child(title("配置文件有错误"))
@@ -1177,13 +1243,17 @@ impl Shell {
                 .child(message.clone())
                 .child(div().text_color(c.muted).child("恢复后这里会自动刷新，资料没有被改动。")),
         };
+        self.obstacle_page(body.child(retry)).into_any_element()
+    }
+
+    fn obstacle_page(&self, body: Div) -> impl IntoElement + use<> {
         div()
             .track_focus(&self.list_focus)
             .size_full()
             .overflow_y_scrollbar()
             .px(px(40.))
             .py(px(32.))
-            .child(body.child(retry).id("obstacle").role(Role::Alert).test_support())
+            .child(body.id("obstacle").role(Role::Alert).test_support())
     }
 }
 
@@ -1277,15 +1347,20 @@ impl Render for Shell {
         self.preview.update(cx, |p, _| p.alone = narrow);
 
         let main = if let Some(problem) = self.problem.clone() {
-            self.obstacle(&problem, cx).into_any_element()
+            self.obstacle(&problem, cx)
         } else if !ready {
             blank("正在读取存放目录……", "", cx).id("starting").test_support().into_any_element()
-        } else if self.trash_open {
+        } else if self.page != Page::Files {
+            let page = match self.page {
+                Page::Projects => self.projects.clone().into_any_element(),
+                Page::Settings => self.settings.clone().into_any_element(),
+                _ => self.trash.clone().into_any_element(),
+            };
             div()
                 .size_full()
                 .flex()
                 .when(!medium, |d| d.child(div().w(NAV_WIDTH).h_full().flex_none().child(self.nav(false, cx))))
-                .child(div().track_focus(&self.list_focus).flex_1().min_w_0().h_full().child(self.trash.clone()))
+                .child(div().track_focus(&self.list_focus).flex_1().min_w_0().h_full().child(page))
                 .into_any_element()
         } else {
             let show_list = !narrow || !self.detail_open;

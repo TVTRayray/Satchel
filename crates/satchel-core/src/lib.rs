@@ -28,7 +28,7 @@ pub use api::{
     Versions,
 };
 pub use cleanup::{Cleanup, KEEP_DAYS, KEEP_VERSIONS, Purged};
-pub use config::{Config, Permissions};
+pub use config::{Config, Permissions, expand};
 pub use error::{Error, Result};
 pub use git::repo_of;
 pub use hook::{HookState, hook_state};

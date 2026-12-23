@@ -537,3 +537,19 @@ fn a_waiting_writer_does_not_write_into_the_old_store() {
     assert_eq!(code(waiting.add(Input::Reader(&mut "x".as_bytes()), &new)), "bad_root");
     assert_eq!(contents(&f.dir("store")), before);
 }
+
+#[test]
+fn the_first_config_is_created_once() {
+    let f = Fixture::new();
+    fs::create_dir(f.dir("fresh")).unwrap();
+    let path = f.dir("新的/satchel/config.toml");
+    assert_eq!(code(Config::create(&path, &f.dir("没有"))), "bad_root");
+    assert_eq!(code(Config::create(&path, Path::new("相对"))), "invalid");
+    assert!(!path.exists());
+    Config::create(&path, &f.dir("fresh")).unwrap();
+    let config = Config::read(path.clone()).unwrap();
+    assert_eq!((config.root, config.permissions), (f.dir("fresh"), Permissions::default()));
+    let text = fs::read(&path).unwrap();
+    assert_eq!(code(Config::create(&path, &f.dir("store"))), "io");
+    assert_eq!(fs::read(&path).unwrap(), text);
+}

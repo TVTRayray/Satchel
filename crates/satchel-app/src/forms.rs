@@ -75,7 +75,7 @@ pub fn show<V: Render + Focusable>(
 }
 
 /// 有焦点的控件消失或变灰后，焦点回到默认的地方，否则按键和 Esc 都没有去处。
-fn hold_focus<V: Focusable>(window: &mut Window, cx: &mut Context<V>) -> Subscription {
+pub fn hold_focus<V: Focusable>(window: &mut Window, cx: &mut Context<V>) -> Subscription {
     cx.on_focus_lost(window, |this, window, cx| {
         if window.has_active_dialog(cx) {
             this.focus_handle(cx).focus(window, cx);
@@ -105,6 +105,11 @@ impl Choice {
 
     pub fn cancel() -> Choice {
         Choice { id: "ask-cancel", label: "取消".into(), danger: false, act: None }
+    }
+
+    /// “取消”容易看错意思时，写明是不做什么。
+    pub fn keep(label: &str) -> Choice {
+        Choice { label: label.into(), ..Choice::cancel() }
     }
 
     pub fn danger(mut self) -> Choice {
@@ -172,19 +177,24 @@ impl Render for Ask {
     }
 }
 
-fn footer() -> Div {
+pub fn footer() -> Div {
     div().flex().flex_wrap().justify_end().gap(px(8.))
 }
 
-fn field(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+pub fn field(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
     div().flex().flex_col().gap(px(4.)).child(note(cx).child(label)).child(control)
 }
 
-fn text_field(state: &Entity<InputState>, id: impl Into<gpui_kit::ElementId>, label: &'static str, cx: &App) -> Input {
+pub fn text_field(
+    state: &Entity<InputState>,
+    id: impl Into<gpui_kit::ElementId>,
+    label: &'static str,
+    cx: &App,
+) -> Input {
     Input::new(state).id(id).aria_label(label).h(px(32.)).bg(colors(cx).field)
 }
 
-fn problem(text: &str, cx: &App) -> impl IntoElement + use<> {
+pub fn problem(text: &str, cx: &App) -> impl IntoElement + use<> {
     let text = text.to_owned();
     div()
         .id("form-problem")
@@ -195,9 +205,30 @@ fn problem(text: &str, cx: &App) -> impl IntoElement + use<> {
         .child(text)
 }
 
-fn entry(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+pub fn entry(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let text = text.into();
     cx.new(|cx| InputState::new(window, cx).default_value(text))
+}
+
+/// 让用户选一个目录，选好或打不开时交给 `then`；取消了就什么也不做。
+pub fn choose_folder<V: 'static>(
+    window: &mut Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, Result<PathBuf, String>, &mut Window, &mut Context<V>) + 'static,
+) {
+    let options = PathPromptOptions { files: false, directories: true, multiple: false, prompt: None };
+    let answer = cx.prompt_for_paths(options);
+    cx.spawn_in(window, async move |this, cx| {
+        let picked = match answer.await {
+            Ok(Ok(Some(paths))) => paths.into_iter().next().map(Ok),
+            Ok(Err(e)) => Some(Err(format!("选择目录的窗口打不开：{e}。可以直接填路径。"))),
+            _ => None,
+        };
+        if let Some(picked) = picked {
+            _ = this.update_in(cx, |this, window, cx| then(this, picked, window, cx));
+        }
+    })
+    .detach();
 }
 
 // ---- 存到哪里 ----

@@ -4,8 +4,8 @@ use crate::{
     load::size,
     preview::when,
     store::Store,
-    theme::{SMALL, bold, colors, note},
-    widgets::{Probe as _, blank, button},
+    theme::{SMALL, colors, note},
+    widgets::{Probe as _, blank, button, heading},
 };
 use gpui_kit::{
     Context, EventEmitter, Task, Window,
@@ -162,8 +162,6 @@ impl Render for TrashPage {
         let count = self.entries().len();
         let old: Vec<String> = self.entries().iter().filter(|e| is_old(e)).map(|e| e.trash_id.clone()).collect();
         let unreadable = self.overview.as_ref().map_or(0, |o| o.unreadable_trash.len());
-        let heading =
-            |text: &str| div().text_size(px(18.)).line_height(px(24.)).font_weight(bold()).child(text.to_owned());
         let narrow = window.viewport_size().width <= px(680.);
         let old_count = old.len();
         let list = if count == 0 {

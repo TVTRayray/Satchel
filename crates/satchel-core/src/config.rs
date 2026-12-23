@@ -58,7 +58,11 @@ impl Config {
     }
 
     pub fn load() -> Result<Config> {
-        let path = Config::location()?;
+        Config::read(Config::location()?)
+    }
+
+    /// 读指定的配置文件。
+    pub fn read(path: PathBuf) -> Result<Config> {
         let text = match fs::read_to_string(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::ConfigMissing(path)),
             other => other.at("读取配置", &path)?,
@@ -77,8 +81,8 @@ impl Config {
     }
 
     /// 第一次使用时新建配置。存放目录要由用户先建好；已有配置时不覆盖。
-    pub fn create(root: &Path) -> Result<()> {
-        let (path, root) = (Config::location()?, expand(root)?);
+    pub fn create(path: &Path, root: &Path) -> Result<()> {
+        let root = expand(root)?;
         Layout::open(&root)?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).at("新建目录", dir)?;
@@ -86,8 +90,8 @@ impl Config {
         let mut doc = DocumentMut::new();
         set_root(&mut doc, &root)?;
         set_permissions(&mut doc, Permissions::default());
-        let staged = check(&path, &doc)?;
-        fsx::rename_noreplace(&staged.path, &path).at("新建配置", &path)?;
+        let staged = check(path, &doc)?;
+        fsx::rename_noreplace(&staged.path, path).at("新建配置", path)?;
         staged.placed();
         Ok(())
     }
@@ -155,7 +159,7 @@ fn put(item: &mut Item, mut new: Value) {
 }
 
 /// 把开头的 `~` 换成主目录；其余必须是绝对路径。
-pub(crate) fn expand(path: &Path) -> Result<PathBuf> {
+pub fn expand(path: &Path) -> Result<PathBuf> {
     let full = match path.strip_prefix("~") {
         Ok(rest) => home()?.join(rest),
         Err(_) => path.to_path_buf(),

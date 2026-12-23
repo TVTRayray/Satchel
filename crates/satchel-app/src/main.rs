@@ -14,6 +14,8 @@ mod load;
 mod memory;
 mod picture;
 mod preview;
+mod projects;
+mod settings;
 mod shell;
 mod store;
 mod table_view;

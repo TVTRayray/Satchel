@@ -13,7 +13,7 @@ use satchel_core::{Caller, Config, Error, FileInfo, Input, NewFile, Permissions,
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -52,9 +52,14 @@ impl Fixture {
     }
 
     fn open(&self, caller: Caller, at: Option<&str>) -> Satchel {
-        let config = self.config.lock().unwrap().clone().unwrap();
+        let config = self.config_now().unwrap();
         Satchel::with_config(caller, config, &self.base.join("index"), at.map(|d| self.base.join(d)).as_deref())
             .unwrap()
+    }
+
+    /// 写过配置文件的按文件来，与真实程序一样；其余测试直接用内存里的。
+    fn config_now(&self) -> satchel_core::Result<Config> {
+        read_config(&self.base, &self.config)
     }
 
     fn agent_nowhere(&self) -> Satchel {
@@ -71,12 +76,9 @@ impl Fixture {
     }
 
     fn store(&self) -> Store {
-        let (config, index) = (self.config.clone(), self.base.join("index"));
-        let missing = self.base.join("config/config.toml");
-        let open = move || match config.lock().unwrap().clone() {
-            Some(config) => Satchel::with_config(Caller::human(), config, &index, None),
-            None => Err(Error::ConfigMissing(missing.clone())),
-        };
+        let (config, base) = (self.config.clone(), self.base.clone());
+        let open =
+            move || Satchel::with_config(Caller::human(), read_config(&base, &config)?, &base.join("index"), None);
         // 文件系统通知来自别的线程，时机不定；这里不接它，由测试自己发信号。真实的通知在 store.rs 里测。
         Store::new(open, async_channel::bounded(1).0)
     }
@@ -97,6 +99,14 @@ impl Fixture {
             Ui { handle, shell }
         })
     }
+}
+
+fn read_config(base: &Path, memory: &Mutex<Option<Config>>) -> satchel_core::Result<Config> {
+    let file = base.join("config/config.toml");
+    if file.exists() {
+        return Config::read(file);
+    }
+    memory.lock().unwrap().clone().ok_or(Error::ConfigMissing(file))
 }
 
 struct Ui {
@@ -1694,3 +1704,6 @@ async fn files_still_being_checked_are_not_left_out(cx: &mut TestAppContext) {
     let stored = f.human().overview().unwrap().files;
     assert!(["一.md", "二.md"].iter().all(|n| stored.iter().any(|x| &x.name == n)));
 }
+
+#[path = "tests_manage.rs"]
+mod manage;

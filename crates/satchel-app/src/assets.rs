@@ -17,10 +17,12 @@ gpui_kit::assets::icon_assets!(
         FileSymlink,
         FileText,
         Folder,
+        FolderGit2,
         Image,
         Menu,
         RefreshCw,
         Search,
+        Settings,
         SquareTerminal,
         Table,
         Trash,
@@ -75,11 +77,17 @@ mod tests {
     #[test]
     fn icons_are_bundled_with_thin_strokes() {
         let files = ["a.md", "a.sql", "a.rs", "a.log", "a.csv", "a.png", "a.pdf"].map(file_icon);
-        for icon in
-            [IconName::Bell, IconName::Folder, IconName::Menu, IconName::RefreshCw, IconName::Search, IconName::Trash]
-                .into_iter()
-                .chain(files)
-        {
+        let others = [
+            IconName::Bell,
+            IconName::Folder,
+            IconName::FolderGit2,
+            IconName::Menu,
+            IconName::RefreshCw,
+            IconName::Search,
+            IconName::Settings,
+            IconName::Trash,
+        ];
+        for icon in others.into_iter().chain(files) {
             let svg = AppAssets.load(&icon.path()).unwrap().expect("图标在包里");
             assert!(String::from_utf8_lossy(&svg).contains("stroke-width=\"1.5\""));
         }

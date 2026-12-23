@@ -5,7 +5,9 @@ use crate::{
     history,
     load::size,
     preview::PreviewEvent,
-    shell::Shell,
+    projects::{ProjectForm, ProjectsEvent, Registered},
+    settings::{RootEvent, RootForm, SettingsEvent},
+    shell::{Page, Shell},
     theme::colors,
     trash::TrashEvent,
     widgets::{Probe as _, button},
@@ -13,7 +15,7 @@ use crate::{
 use gpui_kit::{
     Context, IntoElement, Role, Subscription, Task, WeakEntity, Window, component::WindowExt as _, div, prelude::*, px,
 };
-use satchel_core::{Cleanup, Error, FileInfo, ProjectName, Satchel, Target};
+use satchel_core::{Cleanup, Error, FileInfo, Project, ProjectName, Satchel, Target};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 type Then = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
@@ -44,6 +46,8 @@ pub struct Changes {
     /// 保存之后接着做的事。
     after_save: Option<Then>,
     asking: Option<WeakEntity<Ask>>,
+    /// 正在复制存放目录。
+    moving: bool,
     _form: Option<Subscription>,
 }
 
@@ -204,6 +208,10 @@ impl Shell {
 
     /// 关闭窗口之前问一声。返回能不能现在就关。
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.changes.moving {
+            self.say("正在更换存放路径，完成后再关窗口", None, window, cx);
+            return false;
+        }
         if !self.preview.read(cx).dirty(cx) {
             return true;
         }
@@ -292,7 +300,7 @@ impl Shell {
             return;
         }
         if overview.projects.is_empty() {
-            return self.fail("还没有登记项目，先在代码目录里运行 satchel project register。", cx);
+            return self.fail("还没有登记项目，先在“项目登记”里登记一个。", cx);
         }
         let (store, preset) = (self.store.clone(), self.preset());
         let form = cx.new(|cx| AddForm::new(store, overview, preset, window, cx));
@@ -402,22 +410,177 @@ impl Shell {
         );
     }
 
-    // ---- 回收站 ----
+    // ---- 其他页面 ----
 
-    pub fn open_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.guard(window, cx, |this, _, cx| {
+    pub fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.guard(window, cx, move |this, _, cx| {
             this.nav_open = false;
-            this.trash_open = true;
-            if let Some(overview) = this.overview.clone() {
-                this.trash.update(cx, |t, cx| t.show(overview, cx));
-            }
+            this.page = page;
+            this.fill_page(cx);
             cx.notify();
         });
     }
 
+    // ---- 项目登记 ----
+
+    /// 做完说一声；`done` 给出要说的话和没能一起办成的事。
+    fn manage<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Satchel) -> satchel_core::Result<T> + Send + 'static,
+        done: impl FnOnce(T) -> (String, Vec<String>) + 'static,
+    ) {
+        self.attempt(window, cx, work, |this, result, window, cx| match result.map(done) {
+            Ok((said, notes)) if notes.is_empty() => this.say(said, None, window, cx),
+            Ok((said, notes)) => this.fail(format!("{said}。{}", notes.join("；")), cx),
+            Err(e) => this.fail(format!("没有完成：{e}"), cx),
+        });
+    }
+
+    pub fn projects_event(&mut self, event: &ProjectsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ProjectsEvent::Back => self.page = Page::Files,
+            ProjectsEvent::Register(name) => self.register(name.clone(), window, cx),
+            ProjectsEvent::Edit(project) => self.project_form(Some(project.clone()), None, window, cx),
+            ProjectsEvent::Unregister { name, broken } => self.ask_unregister(name.clone(), *broken, window, cx),
+            ProjectsEvent::Hook { dir, on } => {
+                let (dir, on) = (dir.clone(), *on);
+                let said = if on { "提交前检查已装好" } else { "提交前检查已去掉" };
+                self.manage(window, cx, move |s| s.set_hook(&dir, on), move |()| (said.into(), Vec::new()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn register(&mut self, name: Option<ProjectName>, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_form(None, name, window, cx);
+    }
+
+    fn project_form(
+        &mut self,
+        editing: Option<Project>,
+        name: Option<ProjectName>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let title = if editing.is_some() { "编辑项目" } else { "登记项目" };
+        let store = self.store.clone();
+        let form = cx.new(|cx| ProjectForm::new(store, editing, name, window, cx));
+        self.changes._form = Some(cx.subscribe_in(&form, window, |this, _, event, window, cx| {
+            let Registered { project, notes, edited } = event;
+            this.request_refresh();
+            let said = if *edited { "已保存" } else { "已登记" };
+            let said = format!("{said} {} / {}", project.client, project.name);
+            if notes.is_empty() {
+                this.say(said, None, window, cx);
+            } else {
+                this.fail(format!("{said}。{}", notes.join("；")), cx);
+            }
+        }));
+        forms::show(title, &form, |form| form.busy, window, cx);
+    }
+
+    fn ask_unregister(&mut self, name: ProjectName, broken: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = format!("{} / {}", name.client, name.name);
+        let (title, text, label) = if broken {
+            let text = format!("“{shown}”的登记文件会改名留在原处，之后可以重新登记。资料不受影响。");
+            ("挪开登记文件？", text, "挪开")
+        } else {
+            let text = format!(
+                "“{shown}”的资料、旧版本和回收站都会留着。取消后 agent 在它的代码目录里不能再存取资料，提交前检查也会去掉。"
+            );
+            ("取消登记？", text, "取消登记")
+        };
+        let shell = cx.entity().downgrade();
+        let act = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            _ = shell.update(cx, |this, cx| {
+                let said = format!("已{} {shown}", if broken { "挪开登记文件：" } else { "取消登记" });
+                this.manage(window, cx, move |s| s.unregister(&name), move |notes| (said, notes));
+            });
+        };
+        let go = Choice::new("ask-unregister", label, act).danger();
+        let stay = if broken { Choice::cancel() } else { Choice::keep("保留登记") };
+        Ask::open(title, text, vec![stay, go], window, cx);
+    }
+
+    // ---- 设置 ----
+
+    pub fn settings_event(&mut self, event: &SettingsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SettingsEvent::Back => self.page = Page::Files,
+            SettingsEvent::Permissions(wanted, said) => {
+                let (wanted, said) = (*wanted, said.clone());
+                self.attempt(
+                    window,
+                    cx,
+                    move |s| s.set_permissions(wanted),
+                    move |this, result, window, cx| {
+                        match result {
+                            Ok(()) => this.say(said, None, window, cx),
+                            Err(e) => this.fail(format!("没有改成：{e}"), cx),
+                        }
+                        this.settings.update(cx, |p, cx| p.show(cx));
+                    },
+                );
+            }
+            SettingsEvent::ChangeRoot => self.change_root(window, cx),
+            SettingsEvent::DeleteOldRoot(path) => self.ask_delete_root(path.clone(), window, cx),
+            SettingsEvent::Reindex => {
+                self.say("正在重建索引……", None, window, cx);
+                self.manage(
+                    window,
+                    cx,
+                    |s| s.reindex(),
+                    |done| (format!("索引已重建，共 {} 个文件", done.files), Vec::new()),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn change_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let store = self.store.clone();
+        let form = cx.new(|cx| RootForm::new(store, None, window, cx));
+        self.changes._form = Some(cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+            RootEvent::Moving(on) => this.changes.moving = *on,
+            RootEvent::Moved(moved) => {
+                let to = moved.to.display();
+                let text = format!("已换到 {to}，共 {}。旧目录还留着，确认没问题后在这里删除", size(moved.bytes));
+                this.say(text, None, window, cx);
+                this.request_refresh();
+            }
+            RootEvent::Created => {}
+        }));
+        forms::show("更换存放路径", &form, |form| form.busy, window, cx);
+    }
+
+    fn ask_delete_root(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = path.display().to_string();
+        let text =
+            format!("{shown} 会被永久删除，无法恢复。里面的内容在更换时已经完整复制过；换走之后又有改动的话，不会删。");
+        let shell = cx.entity().downgrade();
+        let act = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            _ = shell.update(cx, |this, cx| {
+                let said = format!("已删除旧目录 {shown}");
+                this.manage(window, cx, move |s| s.delete_old_root(&path), move |()| (said, Vec::new()));
+            });
+        };
+        let delete = Choice::new("ask-delete-root", "永久删除旧目录", act).danger();
+        Ask::open("删除旧目录？", text, vec![Choice::cancel(), delete], window, cx);
+    }
+
+    // ---- 回收站 ----
+
     pub fn trash_event(&mut self, event: &TrashEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            TrashEvent::Back => self.trash_open = false,
+            TrashEvent::Back => self.page = Page::Files,
             TrashEvent::Restore { id, name } => self.restore(id.clone(), name.clone(), None, window, cx),
             TrashEvent::Purge { ids, all } => self.ask_purge(ids.clone(), *all, window, cx),
             TrashEvent::Clean(plan) => self.ask_clean(plan.clone(), window, cx),
