@@ -148,6 +148,15 @@ impl Opener {
     }
 }
 
+/// 在系统文件管理器中打开目录（传入文件时打开其所在目录）。
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    let child = Command::new(DESKTOP_DEFAULT).arg(dir).spawn();
+    let mut child = child.map_err(|e| format!("打不开文件管理器：{e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,9 +2,12 @@
 
 use crate::{
     actions::*,
-    assets::file_icon,
+    assets::{file_icon, file_icon_color},
     changes::{Changes, Reveal},
-    listing::{Finder, Listing, NavItem, Period, Place, Query, nav_items},
+    forms::ShortcutsDialog,
+    kind::Opener,
+    listing::{Finder, Listing, NavItem, Period, Place, Query, SortOrder, nav_items_tree},
+    prefs::{SavedPlace, ThemeChoice, UiPrefs},
     preview::Preview,
     projects::ProjectsPage,
     settings::{RootEvent, RootForm, SettingsPage},
@@ -12,17 +15,18 @@ use crate::{
     theme::{self, bold, colors, note},
     trace,
     trash::{self, TrashPage},
-    widgets::{Probe as _, blank, button, focus_frame, focus_ring, icon, marked, tab, tool},
+    widgets::{Probe as _, badge, blank, button, focus_frame, focus_ring, icon, kbd, marked, tab, tool},
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable, Pixels,
-    PlatformInput, Role, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task, Window,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, Role, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, Task, Window,
     assets::IconName,
     component::{
-        Sizable as _, VirtualListScrollHandle, WindowExt as _,
+        Selectable as _, Sizable as _, VirtualListScrollHandle, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
         v_virtual_list,
     },
@@ -30,8 +34,9 @@ use gpui_kit::{
     prelude::*,
     px, size,
 };
-use satchel_core::{FileInfo, Overview, Usage, Warning, is_under, printable};
+use satchel_core::{FileInfo, Overview, ProjectName, Usage, Warning, is_under, printable};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::Path,
     rc::Rc,
@@ -47,11 +52,45 @@ const LONGEST_REST: Duration = Duration::from_secs(10);
 /// 停止输入多久后开始搜索。
 const TYPING: Duration = Duration::from_millis(150);
 
-const NAV_WIDTH: Pixels = px(232.);
 /// 窗口窄到这个宽度，导航收成按钮。
 const MEDIUM: Pixels = px(940.);
 /// 再窄就只显示列表和详情中的一个。
 const NARROW: Pixels = px(680.);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Splitter {
+    Nav,
+    List,
+}
+
+#[derive(Clone)]
+struct DragFiles {
+    ids: Vec<String>,
+    label: String,
+}
+
+#[derive(Clone)]
+struct DragTask {
+    project: ProjectName,
+    task: String,
+}
+
+struct DragBadge(String);
+
+impl Render for DragBadge {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .bg(c.paper)
+            .border_1()
+            .border_color(c.accent)
+            .text_color(c.ink)
+            .text_size(theme::SMALL)
+            .child(self.0.clone())
+    }
+}
 
 pub struct Gone {
     id: String,
@@ -80,7 +119,13 @@ pub struct Shell {
     pub listing: Listing,
     finder: Finder,
     input: Entity<InputState>,
+    search_open: bool,
+    nav_filter: Entity<InputState>,
+    nav_filter_text: String,
     pub selected: Option<String>,
+    /// 多选的文件编号集合。
+    pub selected_ids: BTreeSet<String>,
+    anchor_row: Option<usize>,
     /// 刚才还选中、现在已经不在的文件。
     pub gone: Option<Gone>,
     pub preview: Entity<Preview>,
@@ -91,6 +136,12 @@ pub struct Shell {
     setup: Option<Entity<RootForm>>,
     pub page: Page,
     pub changes: Changes,
+    pub prefs: UiPrefs,
+    pub expanded_projects: BTreeSet<ProjectName>,
+    collapsed_projects: BTreeSet<ProjectName>,
+    collapsed_clients: BTreeSet<String>,
+    open_with: BTreeMap<String, String>,
+    dragging: Option<Splitter>,
 
     /// 只发生一次的事。命令行随后可能从磁盘上取走，这里收到了就留着，直到用户点“知道了”。
     once: Vec<Warning>,
@@ -127,11 +178,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Shell {
         let (changed, incoming) = changes;
+        let prefs = UiPrefs::load();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名和正文"));
+        let nav_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选目录"));
         let preview = cx.new(|cx| Preview::new(store.clone(), window, cx));
         let trash = cx.new(|_| TrashPage::new(store.clone()));
         let projects = cx.new(|_| ProjectsPage::new());
         let settings = cx.new(|_| SettingsPage::new(store.clone()));
+        settings.update(cx, |s, cx| s.set_appearance(prefs.theme, prefs.font_scale, prefs.close_to_tray, cx));
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true)
@@ -142,12 +196,22 @@ impl Shell {
                 InputEvent::PressEnter { .. } => this.enter_list(window, cx),
                 _ => {}
             }),
+            cx.subscribe_in(&nav_filter, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.nav_filter_text = input.read(cx).value().to_string();
+                    this.rebuild(cx);
+                }
+            }),
             cx.subscribe_in(&preview, window, |this, _, event, window, cx| this.preview_event(event, window, cx)),
             cx.on_focus_lost(window, Self::regain_focus),
             cx.subscribe_in(&trash, window, |this, _, event, window, cx| this.trash_event(event, window, cx)),
             cx.subscribe_in(&projects, window, |this, _, event, window, cx| this.projects_event(event, window, cx)),
             cx.subscribe_in(&settings, window, |this, _, event, window, cx| this.settings_event(event, window, cx)),
-            cx.observe_window_appearance(window, |_, window, cx| theme::follow_system(window, cx)),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.prefs.theme == ThemeChoice::System {
+                    theme::apply_choice(this.prefs.theme, this.prefs.font_scale, window.appearance(), cx);
+                }
+            }),
             // 切回窗口时补看一眼，网络盘等监视不到的变化也能赶上。
             cx.observe_window_activation(window, |this, window, _| {
                 if window.is_window_active() {
@@ -155,6 +219,10 @@ impl Shell {
                 }
             }),
         ];
+        let mut listing = Listing::default();
+        if let Some(saved) = prefs.last_place.clone() {
+            listing.query.place = saved.into_place();
+        }
         let list_focus = cx.focus_handle().tab_stop(true);
         window.focus(&list_focus, cx);
         Shell {
@@ -163,10 +231,15 @@ impl Shell {
             problem: None,
             trouble: None,
             live: true,
-            listing: Listing::default(),
+            listing,
             finder: Finder::default(),
             input,
+            search_open: false,
+            nav_filter,
+            nav_filter_text: String::new(),
             selected: None,
+            selected_ids: BTreeSet::new(),
+            anchor_row: None,
             gone: None,
             preview,
             trash,
@@ -175,6 +248,12 @@ impl Shell {
             setup: None,
             page: Page::Files,
             changes: Changes::default(),
+            prefs,
+            expanded_projects: BTreeSet::new(),
+            collapsed_projects: BTreeSet::new(),
+            collapsed_clients: BTreeSet::new(),
+            open_with: BTreeMap::new(),
+            dragging: None,
             once: Vec::new(),
             lasting: Vec::new(),
             seen: Vec::new(),
@@ -271,7 +350,10 @@ impl Shell {
         self.collect_notices(&overview);
         let overview = Rc::new(overview);
         self.overview = Some(overview.clone());
+        self.open_with = open_with.clone();
         self.listing.query.place.settle(&overview);
+        let valid_ids: BTreeSet<&str> = overview.files.iter().map(|f| f.id.as_str()).collect();
+        self.selected_ids.retain(|id| valid_ids.contains(id.as_str()));
         self.rebuild(cx);
         self.preview.update(cx, |p, cx| p.configure(&overview.root, open_with, cx));
         self.fill_page(cx);
@@ -417,7 +499,14 @@ impl Shell {
     /// 按现在的位置和筛选重排列表与导航。
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(overview) = &self.overview else { return };
-        self.nav = nav_items(overview, &self.listing.query.place);
+        self.nav = nav_items_tree(
+            overview,
+            &self.listing.query.place,
+            &self.collapsed_clients,
+            &self.expanded_projects,
+            &self.collapsed_projects,
+            &self.nav_filter_text,
+        );
         if !self.finder.active() {
             self.listing.browse(overview);
         }
@@ -444,7 +533,14 @@ impl Shell {
             cx.notify();
         }
         if self.listing.query.place != place {
-            self.listing.query.place = place;
+            if let Some(proj) = place.project() {
+                self.collapsed_projects.remove(proj);
+            }
+            self.listing.query.place = place.clone();
+            self.selected_ids.clear();
+            self.anchor_row = None;
+            self.prefs.last_place = Some(SavedPlace::from_place(&place));
+            self.prefs.save();
             self.requery(window, cx);
         }
     }
@@ -604,12 +700,23 @@ impl Shell {
     }
 
     fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.typed(cx);
         window.focus(&self.list_focus, cx);
     }
 
-    /// Esc 依次关闭：目录、回收站等页面、查找条、编辑、搜索、详情。
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Files;
+        self.search_open = true;
+        self.input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Esc 依次关闭：目录、回收站等页面、查找条、编辑、搜索、多选、详情。
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav_open {
             self.nav_open = false;
@@ -619,8 +726,10 @@ impl Shell {
         } else if self.preview.update(cx, |p, cx| p.close_find(window, cx)) {
         } else if self.preview.read(cx).editing() {
             self.guard(window, cx, |this, window, cx| this.preview.update(cx, |p, cx| p.focus_body(window, cx)));
-        } else if self.finder.active() {
+        } else if self.finder.active() || self.search_open {
             self.leave_search(window, cx);
+        } else if self.selected_ids.len() > 1 {
+            self.selected_ids.clear();
         } else if self.detail_open {
             self.detail_open = false;
             window.focus(&self.list_focus, cx);
@@ -628,61 +737,31 @@ impl Shell {
         cx.notify();
     }
 
-    // ---- 绘制 ----
-
-    fn header(&self, medium: bool, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colors(cx);
-        div()
-            .flex_none()
-            .h(px(52.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(14.))
-            .border_b_1()
-            .border_color(c.line)
-            .when(medium, |d| {
-                d.child(
-                    Button::new("menu")
-                        .outline()
-                        .size(px(32.))
-                        .icon(IconName::Menu)
-                        .accessibility_label("目录")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.nav_open = !this.nav_open;
-                            if this.nav_open {
-                                window.focus(&this.nav_focus, cx);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!narrow, |d| d.child(div().flex_none().text_size(px(16.)).font_weight(bold()).child("Satchel")))
-            .child(
-                div().flex_1().flex().justify_center().child(
-                    div().key_context("SearchBox").w_full().max_w(px(620.)).child(
-                        Input::new(&self.input)
-                            .id("search")
-                            .aria_label("搜索文件名和正文")
-                            .h(px(34.))
-                            .bg(c.field)
-                            .bordered(false)
-                            .cleanable(true)
-                            .prefix(icon(IconName::Search, cx))
-                            .when(!medium, |i| {
-                                i.suffix(
-                                    note(cx)
-                                        .px(px(5.))
-                                        .border_1()
-                                        .border_color(c.strong_line)
-                                        .line_height(px(18.))
-                                        .child("Ctrl K"),
-                                )
-                            }),
-                    ),
-                ),
-            )
+    fn toggle_nav(&mut self, cx: &mut Context<Self>) {
+        self.prefs.nav_collapsed = !self.prefs.nav_collapsed;
+        self.prefs.save();
+        cx.notify();
     }
+
+    fn rename_nav_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.listing.query.place.clone() {
+            Place::Client(c) => self.rename_client_dialog(c, window, cx),
+            Place::Project(p) => self.edit_project_by_name(p, window, cx),
+            Place::Task(p, t) => self.rename_or_move_task(p, t, window, cx),
+            Place::All => {}
+        }
+    }
+
+    fn delete_nav_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.listing.query.place.clone() {
+            Place::Client(c) => self.ask_delete_client(c, window, cx),
+            Place::Project(p) => self.ask_delete_project(p, window, cx),
+            Place::Task(p, t) => self.ask_delete_task(p, t, window, cx),
+            Place::All => {}
+        }
+    }
+
+    // ---- 绘制 ----
 
     fn notices(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let c = colors(cx);
@@ -734,11 +813,90 @@ impl Shell {
         let c = colors(cx);
         let here = &self.listing.query.place;
         let height = if floating { px(40.) } else { px(28.) };
+        let shell = cx.entity().downgrade();
+        let show_nav_filter =
+            self.overview.as_ref().is_some_and(|o| o.projects.len() >= 4) || !self.nav_filter_text.is_empty();
         let items = self.nav.iter().enumerate().map(|(i, item)| {
             let on = &item.place == here && self.page == Page::Files;
             let place = item.place.clone();
+            let place_menu = item.place.clone();
+            let place_drop = item.place.clone();
+            let place_toggle = item.place.clone();
             let client = matches!(item.place, Place::Client(_));
-            div()
+            let is_project = matches!(item.place, Place::Project(_));
+            let is_task = matches!(item.place, Place::Task(..));
+            let chevron = item.expandable.then(|| {
+                let is_expanded = item.expanded;
+                let arrow = if is_expanded { IconName::ChevronDown } else { IconName::ChevronRight };
+                div()
+                    .id(("nav-toggle", i))
+                    .flex_none()
+                    .p(px(2.))
+                    .cursor_pointer()
+                    .child(icon(arrow, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        match &place_toggle {
+                            Place::Client(c) if is_expanded => {
+                                this.collapsed_clients.insert(c.clone());
+                            }
+                            Place::Client(c) => {
+                                this.collapsed_clients.remove(c);
+                            }
+                            Place::Project(p) if is_expanded => {
+                                this.expanded_projects.remove(p);
+                                this.collapsed_projects.insert(p.clone());
+                            }
+                            Place::Project(p) => {
+                                this.collapsed_projects.remove(p);
+                                this.expanded_projects.insert(p.clone());
+                            }
+                            _ => {}
+                        }
+                        this.rebuild(cx);
+                    }))
+            });
+            let quick_add = match &item.place {
+                Place::Client(client_name) => {
+                    let client_name = client_name.clone();
+                    Some(
+                        div()
+                            .id(("nav-add-proj", i))
+                            .flex_none()
+                            .p(px(2.))
+                            .cursor_pointer()
+                            .text_color(c.muted)
+                            .hover(|s| s.bg(c.selected).text_color(c.ink))
+                            .child(icon(IconName::Plus, cx).size(px(13.)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.register_for_client(client_name.clone(), window, cx);
+                            })),
+                    )
+                }
+                Place::Project(project) => {
+                    let project = project.clone();
+                    Some(
+                        div()
+                            .id(("nav-add-task", i))
+                            .flex_none()
+                            .p(px(2.))
+                            .cursor_pointer()
+                            .text_color(c.muted)
+                            .hover(|s| s.bg(c.selected).text_color(c.ink))
+                            .child(icon(IconName::Plus, cx).size(px(13.)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.create_task_in(project.clone(), window, cx);
+                            })),
+                    )
+                }
+                _ => None,
+            };
+            let row = div()
                 .id(("nav", i))
                 .role(Role::TreeItem)
                 .aria_label(item.label.clone())
@@ -747,24 +905,137 @@ impl Shell {
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(6.))
                 .min_h(height)
-                .px(px(12.))
-                .py(px(2.))
+                .ml(if is_task { px(22.) } else { px(8.) })
+                .mr(px(16.))
+                .pl(if is_task {
+                    px(12.)
+                } else if is_project && !item.expandable {
+                    px(26.)
+                } else {
+                    px(8.)
+                })
+                .pr(px(8.))
+                .py(px(3.))
                 .cursor_pointer()
-                .when(client, |d| d.pt(px(10.)).text_size(theme::SMALL).font_weight(bold()).text_color(c.muted))
-                .when(matches!(item.place, Place::Task(..)), |d| d.pl(px(38.)))
-                .when(matches!(item.place, Place::Project(_)), |d| d.child(icon(IconName::Folder, cx)))
+                .when(is_task, |d| d.border_l_1().border_color(if on { c.accent } else { c.line }))
+                .when(client, |d| d.mt(px(8.)).text_size(px(12.)).font_weight(bold()).text_color(c.muted))
+                .children(chevron)
+                .when(matches!(item.place, Place::All), |d| d.child(icon(IconName::FolderOpen, cx)))
+                .when(is_project, |d| d.child(icon(IconName::Folder, cx)))
                 .hover(|s| s.bg(c.hover))
-                .when(on, |d| d.bg(c.selected).child(marker(cx)))
+                .when(on, |d| {
+                    d.bg(c.card).border_1().border_color(c.line).text_color(c.ink).font_weight(bold()).child(marker(cx))
+                })
                 .child(div().flex_1().min_w_0().truncate().child(SharedString::from(item.label.clone())))
-                .child(note(cx).child(item.count.to_string()))
+                .children(quick_add)
+                .child(badge(item.count.to_string(), cx))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.nav_focus, cx);
                     this.nav_open = false;
                     this.detail_open = false;
                     this.go(place.clone(), window, cx);
                 }))
+                .when(is_task, |d| {
+                    let Place::Task(proj, task) = item.place.clone() else { return d };
+                    let badge = format!("移动任务：{task}");
+                    d.on_drag(DragTask { project: proj, task }, move |_, _, _, cx| cx.new(|_| DragBadge(badge.clone())))
+                })
+                .when(is_project || is_task, |d| {
+                    let drop_files_place = place_drop.clone();
+                    d.drag_over::<DragFiles>(|s, _, _, cx| {
+                        s.bg(colors(cx).mark).border_1().border_color(colors(cx).accent)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DragFiles, window, cx| {
+                        this.move_files_to_place(drag.ids.clone(), drop_files_place.clone(), window, cx);
+                    }))
+                })
+                .when(is_project, |d| {
+                    let Place::Project(dest_proj) = place_drop else { return d };
+                    d.drag_over::<DragTask>(|s, _, _, cx| {
+                        s.bg(colors(cx).mark).border_1().border_color(colors(cx).accent)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DragTask, window, cx| {
+                        this.drop_move_task(drag.project.clone(), drag.task.clone(), dest_proj.clone(), window, cx);
+                    }))
+                });
+            let shell = shell.clone();
+            row.context_menu(move |menu, _, _| match place_menu.clone() {
+                Place::All => {
+                    let s1 = shell.clone();
+                    let s2 = shell.clone();
+                    menu.item(PopupMenuItem::new("登记新项目").on_click(move |_, window, cx| {
+                        _ = s1.update(cx, |this, cx| this.register(None, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("在文件管理器中打开根目录").on_click(
+                        move |_, _, cx| {
+                            _ = s2.update(cx, |this, cx| this.reveal_place_in_fm(&Place::All, cx));
+                        },
+                    ))
+                }
+                Place::Client(client_name) => {
+                    let (c1, c2, c3, c4) = (client_name.clone(), client_name.clone(), client_name.clone(), client_name);
+                    let (s1, s2, s3, s4) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
+                    menu.item(PopupMenuItem::new("新建项目").on_click(move |_, window, cx| {
+                        _ = s1.update(cx, |this, cx| this.register_for_client(c1.clone(), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("重命名客户").on_click(move |_, window, cx| {
+                        _ = s2.update(cx, |this, cx| this.rename_client_dialog(c2.clone(), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("在文件管理器中打开").on_click(move |_, _, cx| {
+                        _ = s3.update(cx, |this, cx| this.reveal_place_in_fm(&Place::Client(c3.clone()), cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("删除客户").on_click(move |_, window, cx| {
+                        _ = s4.update(cx, |this, cx| this.ask_delete_client(c4.clone(), window, cx));
+                    }))
+                }
+                Place::Project(project) => {
+                    let (p1, p2, p3, p4, p5) =
+                        (project.clone(), project.clone(), project.clone(), project.clone(), project);
+                    let (s1, s2, s3, s4, s5) =
+                        (shell.clone(), shell.clone(), shell.clone(), shell.clone(), shell.clone());
+                    menu.item(PopupMenuItem::new("新建任务").on_click(move |_, window, cx| {
+                        _ = s1.update(cx, |this, cx| this.create_task_in(p1.clone(), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("新增文件").on_click(move |_, window, cx| {
+                        _ = s2.update(cx, |this, cx| this.add_in_place(Place::Project(p2.clone()), window, cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("编辑 / 改名 / 移动项目").on_click(move |_, window, cx| {
+                        _ = s3.update(cx, |this, cx| this.edit_project_by_name(p3.clone(), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("在文件管理器中打开").on_click(move |_, _, cx| {
+                        _ = s4.update(cx, |this, cx| this.reveal_place_in_fm(&Place::Project(p4.clone()), cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("删除项目").on_click(move |_, window, cx| {
+                        _ = s5.update(cx, |this, cx| this.ask_delete_project(p5.clone(), window, cx));
+                    }))
+                }
+                Place::Task(project, task) => {
+                    let (p1, t1) = (project.clone(), task.clone());
+                    let (p2, t2) = (project.clone(), task.clone());
+                    let (p3, t3) = (project.clone(), task.clone());
+                    let (p4, t4) = (project, task);
+                    let (s1, s2, s3, s4) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
+                    menu.item(PopupMenuItem::new("新增文件").on_click(move |_, window, cx| {
+                        _ = s1
+                            .update(cx, |this, cx| this.add_in_place(Place::Task(p1.clone(), t1.clone()), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("改名或移动任务").on_click(move |_, window, cx| {
+                        _ = s2.update(cx, |this, cx| this.rename_or_move_task(p2.clone(), t2.clone(), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("在文件管理器中打开").on_click(move |_, _, cx| {
+                        _ = s3.update(cx, |this, cx| this.reveal_place_in_fm(&Place::Task(p3.clone(), t3.clone()), cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("删除任务").on_click(move |_, window, cx| {
+                        _ = s4.update(cx, |this, cx| this.ask_delete_task(p4.clone(), t4.clone(), window, cx));
+                    }))
+                }
+            })
         });
         let nav = div()
             .id("nav")
@@ -793,6 +1064,20 @@ impl Shell {
                 this.nav_open = false;
                 this.enter_list(w, cx);
             }))
+            .on_action(cx.listener(|this, _: &Rename, w, cx| this.rename_nav_current(w, cx)))
+            .on_action(cx.listener(|this, _: &Delete, w, cx| this.delete_nav_current(w, cx)))
+            .when(show_nav_filter, |d| {
+                d.child(
+                    div().pl(px(8.)).pr(px(16.)).pb(px(6.)).child(
+                        Input::new(&self.nav_filter)
+                            .id("nav-filter")
+                            .aria_label("筛选目录")
+                            .h(px(28.))
+                            .bg(c.field)
+                            .cleanable(true),
+                    ),
+                )
+            })
             .children(items);
         let count = |n: fn(&Overview) -> usize| self.overview.as_ref().map(|o| n(o));
         let pages = [
@@ -803,6 +1088,7 @@ impl Shell {
         let frame = focus_frame(cx);
         let pages = pages.into_iter().map(|(page, id, label, mark, count)| {
             let frame = frame.clone();
+            let active = self.page == page;
             div()
                 .id(id)
                 .role(Role::Button)
@@ -814,21 +1100,23 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .h(px(36.))
-                .px(px(12.))
+                .h(px(34.))
+                .mx(px(8.))
+                .px(px(8.))
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
-                .when(self.page == page, |d| d.bg(c.selected).child(marker(cx)))
+                .when(active, |d| d.bg(c.card).border_1().border_color(c.line).font_weight(bold()).child(marker(cx)))
                 .child(icon(mark, cx))
                 .child(div().flex_1().child(label))
-                .children(count.map(|n| note(cx).child(n.to_string())))
+                .children(count.map(|n| badge(n.to_string(), cx)))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
         });
         let pages = div()
             .flex_none()
             .flex()
             .flex_col()
-            .py(px(4.))
+            .gap(px(2.))
+            .py(px(6.))
             .border_t_1()
             .border_r_1()
             .border_color(c.line)
@@ -836,6 +1124,84 @@ impl Shell {
             .children(pages);
         let tree = div().relative().flex_1().min_h_0().child(nav).child(focus_ring(&self.nav_focus));
         div().size_full().flex().flex_col().child(tree).child(pages)
+    }
+
+    /// 折叠态的 48px 图标窄栏（仿 EasyUI Sidebar 的 icon-only 模式，带 tooltip）。
+    fn nav_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let here = &self.listing.query.place;
+        let all_on = self.page == Page::Files && *here == Place::All;
+        let projects: Vec<(ProjectName, usize)> = self
+            .nav
+            .iter()
+            .filter_map(|item| match &item.place {
+                Place::Project(p) => Some((p.clone(), item.count)),
+                _ => None,
+            })
+            .collect();
+        let proj_icons = projects.into_iter().enumerate().map(|(i, (proj, count))| {
+            let on = self.page == Page::Files && here.project() == Some(&proj);
+            let label = format!("{} / {}（{count}）", proj.client, proj.name);
+            Button::new(("rail-proj", i))
+                .ghost()
+                .size(px(34.))
+                .icon(IconName::Folder)
+                .tooltip(label)
+                .when(on, |b| b.selected(true))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.go(Place::Project(proj.clone()), window, cx);
+                }))
+        });
+        let pages = [
+            (Page::Projects, "rail-projects", "项目登记", IconName::FolderGit2),
+            (Page::Trash, "rail-trash", "回收站", IconName::Trash),
+            (Page::Settings, "rail-settings", "设置", IconName::Settings),
+        ];
+        let page_icons = pages.into_iter().map(|(page, id, label, mark)| {
+            Button::new(id)
+                .ghost()
+                .size(px(34.))
+                .icon(mark)
+                .tooltip(label)
+                .when(self.page == page, |b| b.selected(true))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
+        });
+        div()
+            .w(px(48.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(c.band)
+            .border_r_1()
+            .border_color(c.line)
+            .py(px(8.))
+            .gap(px(4.))
+            .child(
+                Button::new("rail-all")
+                    .ghost()
+                    .size(px(34.))
+                    .icon(IconName::FolderOpen)
+                    .tooltip("全部文件")
+                    .when(all_on, |b| b.selected(true))
+                    .on_click(cx.listener(|this, _, window, cx| this.go(Place::All, window, cx))),
+            )
+            .child(div().w(px(24.)).h(px(1.)).bg(c.line).my(px(2.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(proj_icons),
+            )
+            .child(div().w(px(24.)).h(px(1.)).bg(c.line).my(px(2.)))
+            .children(page_icons)
     }
 
     fn list(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -853,7 +1219,14 @@ impl Shell {
                 };
                 (title, query.place.search_label(self.finder.everywhere))
             }
-            _ => (query.place.title(), query.place.subtitle()),
+            _ => {
+                let subtitle = if query.extra_filters() > 0 || query.usage.is_some() {
+                    format!("{} · 显示 {} 个", query.place.subtitle(), self.listing.total)
+                } else {
+                    query.place.subtitle()
+                };
+                (query.place.title(), subtitle)
+            }
         };
         let widen = (searching && query.place != Place::All).then(|| {
             let label = if self.finder.everywhere { query.place.narrow_label() } else { "搜全部项目" };
@@ -873,6 +1246,43 @@ impl Shell {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(self.search_open || searching, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(c.card)
+                        .border_b_1()
+                        .border_color(c.line)
+                        .child(
+                            div()
+                                .key_context("SearchBox")
+                                .flex_1()
+                                .min_w_0()
+                                .border_1()
+                                .border_color(c.line)
+                                .bg(c.field)
+                                .child(
+                                    Input::new(&self.input)
+                                        .id("search")
+                                        .aria_label("搜索文件名和正文")
+                                        .h(px(30.))
+                                        .bg(c.field)
+                                        .bordered(false)
+                                        .cleanable(true)
+                                        .prefix(icon(IconName::Search, cx))
+                                        .suffix(kbd("Esc", cx)),
+                                ),
+                        )
+                        .child(tool("search-close", "关闭", None).on_click(cx.listener(|this, _, window, cx| {
+                            this.leave_search(window, cx);
+                        }))),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -912,21 +1322,81 @@ impl Shell {
                     .flex_wrap()
                     .flex_none()
                     .items_center()
-                    .gap_x(px(18.))
+                    .gap_x(px(14.))
                     .px(px(14.))
                     .border_b_1()
                     .border_color(c.line)
                     .children(usages)
-                    .child(div().ml_auto().child(self.filter_menu(cx))),
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(!searching, |d| d.child(self.sort_menu(cx)))
+                            .child(self.filter_menu(cx)),
+                    ),
             )
+            .children(self.batch_bar(cx))
             .children(self.filter_line(cx))
             .children(self.search_notes().map(|text| note(cx).px(px(14.)).py(px(6.)).child(text)))
             .child(self.rows(width, cx))
     }
 
+    fn sort_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.listing.query.sort;
+        let label = if current == SortOrder::ChangedDesc { "排序".to_owned() } else { current.label().to_owned() };
+        let this = cx.entity().downgrade();
+        tool("sort", label, Some(current != SortOrder::ChangedDesc)).dropdown_caret(true).dropdown_menu(
+            move |menu, _, _| {
+                SortOrder::ALL.into_iter().fold(menu, |menu, order| {
+                    let this = this.clone();
+                    menu.item(PopupMenuItem::new(order.label()).checked(current == order).on_click(
+                        move |_, window, cx| {
+                            _ = this.update(cx, |this, cx| this.change_query(|q| q.sort = order, window, cx));
+                        },
+                    ))
+                })
+            },
+        )
+    }
+
+    fn batch_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let n = self.selected_ids.len();
+        (n > 1).then(|| {
+            let c = colors(cx);
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(c.line)
+                .bg(c.selected)
+                .child(div().font_weight(bold()).text_size(theme::SMALL).child(format!("已选 {n} 个文件")))
+                .child(button("batch-move", "移动").on_click(cx.listener(|this, _, window, cx| {
+                    this.batch_move_dialog(window, cx);
+                })))
+                .child(button("batch-tag", "改标签").on_click(cx.listener(|this, _, window, cx| {
+                    this.batch_tag_dialog(window, cx);
+                })))
+                .child(button("batch-delete", "删除").danger().on_click(cx.listener(|this, _, window, cx| {
+                    this.batch_delete(window, cx);
+                })))
+                .child(tool("batch-clear", "取消选择", None).ml_auto().on_click(cx.listener(|this, _, _, cx| {
+                    this.selected_ids.clear();
+                    cx.notify();
+                })))
+        })
+    }
+
     fn filter_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.listing.query.clone();
         let tags = self.overview.as_ref().map(|o| query.tags_here(o)).unwrap_or_default();
+        let sources = self.overview.as_ref().map(|o| query.sources_here(o)).unwrap_or_default();
         let active = query.extra_filters();
         let label = if active == 0 { "筛选".to_owned() } else { format!("筛选 {active}") };
         let this = cx.entity().downgrade();
@@ -944,6 +1414,17 @@ impl Shell {
                 let set = Rc::new(move |q: &mut Query| q.period = period);
                 menu = menu.item(item(period.label().into(), query.period == period, set));
             }
+            if !sources.is_empty() {
+                menu = menu.separator().label("来源");
+                for (source, count) in &sources {
+                    let on = query.source.as_deref() == Some(source.as_str());
+                    let name = source.clone();
+                    let toggle = Rc::new(move |q: &mut Query| {
+                        q.source = if q.source.as_deref() == Some(name.as_str()) { None } else { Some(name.clone()) };
+                    });
+                    menu = menu.item(item(format!("{source}  {count}"), on, toggle));
+                }
+            }
             menu = menu.separator().label(if tags.is_empty() { "这里没有带标签的文件" } else { "标签" });
             for (tag, count) in &tags {
                 let on = query.tags.contains(tag);
@@ -955,13 +1436,16 @@ impl Shell {
         })
     }
 
-    /// 时间和标签条件收在菜单里，开着的时候另起一行写明，免得忘了。
+    /// 时间、来源和标签条件收在菜单里，开着的时候另起一行写明，免得忘了。
     fn filter_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let query = &self.listing.query;
         (query.extra_filters() > 0).then(|| {
             let mut parts = Vec::new();
             if query.period != Period::All {
                 parts.push(query.period.label().to_owned());
+            }
+            if let Some(source) = &query.source {
+                parts.push(format!("来源：{source}"));
             }
             parts.extend(query.tags.iter().map(|t| format!("标签：{t}")));
             div()
@@ -1021,9 +1505,26 @@ impl Shell {
             .on_action(cx.listener(|this, _: &Last, w, cx| this.move_selection(|_| usize::MAX, w, cx)))
             .on_action(cx.listener(|this, _: &Open, w, cx| this.open_detail(w, cx)))
             .on_action(cx.listener(|this, _: &Right, w, cx| this.open_detail(w, cx)))
-            .on_action(cx.listener(|this, _: &Delete, w, cx| this.delete(w, cx)))
+            .on_action(cx.listener(|this, _: &Delete, w, cx| {
+                if this.selected_ids.len() > 1 {
+                    this.batch_delete(w, cx);
+                } else {
+                    this.delete(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Rename, w, cx| {
+                if let Some(file) = this.preview.read(cx).file().cloned()
+                    && this.selected.as_deref() == Some(file.id.as_str())
+                {
+                    this.relocate_file(file, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                this.selected_ids = this.listing.rows.iter().map(|r| r.file.id.clone()).collect();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &Left, w, cx| {
-                if window_is_wide(w) {
+                if window_is_wide(w) && !this.prefs.nav_collapsed {
                     w.focus(&this.nav_focus, cx);
                 }
             }))
@@ -1042,12 +1543,14 @@ impl Shell {
         let c = colors(cx);
         let this_year = jiff::Zoned::now().year();
         let terms = &self.listing.terms;
+        let shell = cx.entity().downgrade();
+        let open_with = self.open_with.clone();
         range
             .filter_map(|i| Some((i, self.listing.rows.get(i)?)))
             .map(|(i, row)| {
-                let file = &row.file;
-                let on = self.selected.as_ref() == Some(&file.id);
-                let place = self.listing.location(file);
+                let file = row.file.clone();
+                let on = self.selected.as_ref() == Some(&file.id) || self.selected_ids.contains(&file.id);
+                let place = self.listing.location(&file);
                 let lines = row.lines.iter().map(|(n, text)| {
                     div()
                         .flex()
@@ -1055,7 +1558,26 @@ impl Shell {
                         .child(div().flex_none().child(n.to_string()))
                         .child(div().flex_1().min_w_0().child(marked(text.clone(), terms, cx)))
                 });
-                div()
+                let tag_pills = (!file.tags.is_empty()).then(|| {
+                    let shown = file.tags.iter().take(3).map(|t| badge(t.clone(), cx));
+                    div().flex().items_center().gap(px(4.)).children(shown)
+                });
+                let drag_ids = if self.selected_ids.contains(&file.id) && self.selected_ids.len() > 1 {
+                    self.selected_ids.iter().cloned().collect::<Vec<_>>()
+                } else {
+                    vec![file.id.clone()]
+                };
+                let drag_label = if drag_ids.len() > 1 {
+                    format!("移动 {} 个文件", drag_ids.len())
+                } else {
+                    format!("移动：{}", file.name)
+                };
+                let drag_payload = DragFiles { ids: drag_ids, label: drag_label };
+                let file_id = file.id.clone();
+                let file_menu = file.clone();
+                let shell = shell.clone();
+                let open_with = open_with.clone();
+                let item = div()
                     .id(("row", i))
                     .role(Role::ListBoxOption)
                     .aria_label(file.name.clone())
@@ -1064,44 +1586,79 @@ impl Shell {
                     .h(row.height())
                     .w_full()
                     .px(px(14.))
+                    .py(px(7.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(2.))
+                    .border_b_1()
+                    .border_color(c.line)
                     .cursor_pointer()
                     .hover(|s| s.bg(c.hover))
                     .when(on, |d| d.bg(c.selected).child(marker(cx)))
                     .child(
                         div()
-                            .h(px(36.))
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(icon(file_icon(&file.name), cx))
+                            .child(icon(file_icon(&file.name), cx).text_color(file_icon_color(&file.name, c.dark)))
+                            .child(div().flex_1().min_w_0().font_weight(bold()).child(marked(
+                                file.name.clone(),
+                                terms,
+                                cx,
+                            )))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(10.))
-                                    .child(div().min_w_0().child(marked(file.name.clone(), terms, cx)))
-                                    .when(!row.found, |d| {
-                                        d.children(
-                                            place.clone().map(|p| note(cx).flex_1().min_w(px(0.)).truncate().child(p)),
-                                        )
-                                    }),
-                            )
-                            .when(show_source, |d| {
-                                d.child(note(cx).w(px(56.)).flex_none().truncate().child(file.source.clone()))
-                            })
-                            .child(note(cx).w(px(84.)).flex_none().text_right().child(short_time(file, this_year))),
+                                note(cx)
+                                    .text_size(px(12.))
+                                    .flex_none()
+                                    .text_right()
+                                    .child(short_time(&file, this_year)),
+                            ),
                     )
-                    .when(row.found, |d| {
-                        d.child(
-                            note(cx)
-                                .pl(px(26.))
-                                .child(div().truncate().child(place.unwrap_or_default()))
-                                .children(lines),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .child(
+                        div()
+                            .pl(px(26.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(note(cx).flex_1().min_w_0().truncate().text_size(px(12.)).child(
+                                place.unwrap_or_else(|| file.usage.map_or_else(String::new, |u| u.as_str().to_owned())),
+                            ))
+                            .children(tag_pills)
+                            .when(show_source, |d| d.child(badge(file.source.clone(), cx))),
+                    )
+                    .when(row.found, |d| d.child(note(cx).pl(px(26.)).children(lines)))
+                    .on_drag(drag_payload, |drag: &DragFiles, _, _, cx| cx.new(|_| DragBadge(drag.label.clone())))
+                    .on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
+                        if e.modifiers().control {
+                            if !this.selected_ids.remove(&file_id) {
+                                if let Some(prev) = this.selected.clone() {
+                                    this.selected_ids.insert(prev);
+                                }
+                                this.selected_ids.insert(file_id.clone());
+                            }
+                            this.anchor_row = Some(i);
+                            window.focus(&this.list_focus, cx);
+                            cx.notify();
+                            return;
+                        }
+                        if e.modifiers().shift {
+                            let start = this.anchor_row.unwrap_or(i);
+                            let (lo, hi) = (start.min(i), start.max(i));
+                            this.selected_ids = this
+                                .listing
+                                .rows
+                                .iter()
+                                .skip(lo)
+                                .take(hi - lo + 1)
+                                .map(|r| r.file.id.clone())
+                                .collect();
+                            window.focus(&this.list_focus, cx);
+                            cx.notify();
+                            return;
+                        }
+                        this.selected_ids.clear();
+                        this.anchor_row = Some(i);
                         if !this.select(Some(i), window, cx) {
                             return;
                         }
@@ -1112,7 +1669,31 @@ impl Shell {
                             this.detail_open = true;
                         }
                     }))
-                    .test_support()
+                    .test_support();
+                item.context_menu(move |menu, _, _| {
+                    let opener = Opener::of(&file_menu.name, &open_with);
+                    let (f1, f2, f3, f4, f5) =
+                        (file_menu.clone(), file_menu.clone(), file_menu.clone(), file_menu.clone(), file_menu.clone());
+                    let (s2, s3, s5) = (shell.clone(), shell.clone(), shell.clone());
+                    menu.item(PopupMenuItem::new(opener.label()).on_click(move |_, _, _| {
+                        _ = opener.run(&f1.path);
+                    }))
+                    .item(PopupMenuItem::new("改名、移动和标签").on_click(move |_, window, cx| {
+                        _ = s2.update(cx, |this, cx| this.relocate_file(f2.clone(), window, cx));
+                    }))
+                    .item(PopupMenuItem::new("在文件管理器中打开").on_click(move |_, _, cx| {
+                        _ = s3.update(cx, |this, cx| this.reveal_file_in_fm(&f3, cx));
+                    }))
+                    .item(PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(f4.path.display().to_string()));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("删除（移入回收站）").on_click(
+                        move |_, window, cx| {
+                            _ = s5.update(cx, |this, cx| this.delete_file(f5.clone(), window, cx));
+                        },
+                    ))
+                })
             })
             .collect()
     }
@@ -1168,11 +1749,12 @@ impl Shell {
         div().track_focus(&self.list_focus).flex_1().overflow_y_scrollbar().child(body)
     }
 
-    fn footer(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn footer(&self, medium: bool, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let counts = self.overview.as_ref().map(|o| format!("{} 个文件，{} 个项目", o.files.len(), o.projects.len()));
         let root = self.overview.as_ref().map(|o| o.root.display().to_string());
         let all = self.every_notice().len();
+        let search_on = self.search_open || self.finder.active();
         let state = if let Some(trouble) = &self.trouble {
             Some(format!("{trouble}（会自动再试）"))
         } else if !self.live && self.overview.is_some() {
@@ -1182,35 +1764,95 @@ impl Shell {
         };
         note(cx)
             .flex_none()
-            .h(px(30.))
+            .h(px(34.))
             .flex()
             .items_center()
-            .gap(px(18.))
-            .px(px(14.))
+            .gap(px(10.))
+            .px(px(8.))
             .border_t_1()
             .border_color(c.line)
             .bg(c.band)
             .overflow_hidden()
             .whitespace_nowrap()
+            .when(medium, |d| {
+                d.child(
+                    Button::new("menu")
+                        .ghost()
+                        .size(px(26.))
+                        .icon(IconName::Menu)
+                        .tooltip("目录")
+                        .accessibility_label("目录")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav_open = !this.nav_open;
+                            if this.nav_open {
+                                window.focus(&this.nav_focus, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!medium, |d| {
+                d.child(
+                    Button::new("toggle-nav")
+                        .ghost()
+                        .size(px(26.))
+                        .icon(IconName::PanelLeft)
+                        .tooltip("折叠/展开目录栏 (Ctrl+B)")
+                        .accessibility_label("折叠或展开目录栏")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_nav(cx))),
+                )
+            })
             .children(counts.map(|t| div().id("counts").aria_label(t.clone()).test_support().flex_none().child(t)))
             .when(!narrow, |d| d.children(root.map(|r| div().min_w_0().truncate().child(r))))
             .children(
                 state.map(|s| div().id("trouble").test_support().min_w_0().truncate().text_color(c.danger).child(s)),
             )
-            .when(all > 0, |d| {
-                d.child(
-                    Button::new("all-notices")
-                        .ghost()
-                        .ml_auto()
-                        .h(px(22.))
-                        .xsmall()
-                        .label(format!("{all} 条提示"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_all_notices = !this.show_all_notices;
-                            cx.notify();
-                        })),
-                )
-            })
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(all > 0, |d| {
+                        d.child(
+                            Button::new("all-notices")
+                                .ghost()
+                                .h(px(24.))
+                                .xsmall()
+                                .label(format!("{all} 条提示"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_all_notices = !this.show_all_notices;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("open-search")
+                            .ghost()
+                            .size(px(26.))
+                            .icon(IconName::Search)
+                            .selected(search_on)
+                            .tooltip("搜索文件名和正文 (Ctrl+K)")
+                            .accessibility_label("搜索文件名和正文")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.search_open && !this.finder.active() {
+                                    this.leave_search(window, cx);
+                                } else {
+                                    this.open_search(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("shortcuts-help")
+                            .ghost()
+                            .size(px(26.))
+                            .icon(IconName::Keyboard)
+                            .tooltip("快捷键速查 (Ctrl+/)")
+                            .accessibility_label("快捷键速查")
+                            .on_click(|_, window, cx| ShortcutsDialog::open(window, cx)),
+                    ),
+            )
     }
 
     fn obstacle(&self, problem: &Problem, cx: &mut Context<Self>) -> AnyElement {
@@ -1347,13 +1989,59 @@ impl Render for Shell {
         let medium = width <= MEDIUM;
         let narrow = width <= NARROW;
         let ready = self.overview.is_some();
-        let list_width = match (medium, narrow) {
-            (_, true) => width,
-            (true, _) => width * (1. / 2.15),
-            _ => (width - NAV_WIDTH) * (1. / 2.15),
+        let show_nav = !medium && !self.prefs.nav_collapsed;
+        let show_rail = !medium && self.prefs.nav_collapsed;
+        let nav_width = px(self.prefs.nav_width);
+        let left_taken = if show_nav {
+            nav_width
+        } else if show_rail {
+            px(48.)
+        } else {
+            px(0.)
+        };
+        let list_width = match (narrow, self.prefs.list_width) {
+            (true, _) => width,
+            (false, Some(w)) => px(w),
+            (false, None) => (width - left_taken) * (1. / 2.15),
         }
-        .max(px(300.));
+        .max(px(260.))
+        .min((width - left_taken - px(240.)).max(px(260.)));
         self.preview.update(cx, |p, _| p.alone = narrow);
+
+        let nav_splitter = |cx: &mut Context<Self>| {
+            div()
+                .id("split-nav")
+                .w(px(5.))
+                .h_full()
+                .flex_none()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|s| s.bg(c.accent))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.dragging = Some(Splitter::Nav);
+                        cx.notify();
+                    }),
+                )
+        };
+        let list_splitter = |cx: &mut Context<Self>| {
+            div()
+                .id("split-list")
+                .w(px(5.))
+                .h_full()
+                .flex_none()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .border_l_1()
+                .border_color(c.line)
+                .hover(|s| s.bg(c.accent))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.dragging = Some(Splitter::List);
+                        cx.notify();
+                    }),
+                )
+        };
 
         let main = if let Some(problem) = self.problem.clone() {
             self.obstacle(&problem, cx)
@@ -1368,7 +2056,10 @@ impl Render for Shell {
             div()
                 .size_full()
                 .flex()
-                .when(!medium, |d| d.child(div().w(NAV_WIDTH).h_full().flex_none().child(self.nav(false, cx))))
+                .when(show_nav, |d| {
+                    d.child(div().w(nav_width).h_full().flex_none().child(self.nav(false, cx))).child(nav_splitter(cx))
+                })
+                .when(show_rail, |d| d.child(self.nav_rail(cx)))
                 .child(div().track_focus(&self.list_focus).flex_1().min_w_0().h_full().child(page))
                 .into_any_element()
         } else {
@@ -1391,17 +2082,20 @@ impl Render for Shell {
             div()
                 .size_full()
                 .flex()
-                .when(!medium, |d| d.child(div().w(NAV_WIDTH).h_full().flex_none().child(self.nav(false, cx))))
+                .when(show_nav, |d| {
+                    d.child(div().w(nav_width).h_full().flex_none().child(self.nav(false, cx))).child(nav_splitter(cx))
+                })
+                .when(show_rail, |d| d.child(self.nav_rail(cx)))
                 .when(show_list, |d| {
                     d.child(
                         div()
                             .h_full()
                             .map(|d| if narrow { d.flex_1() } else { d.w(list_width).flex_none() })
                             .min_w_0()
-                            .when(!narrow, |d| d.border_r_1().border_color(c.line))
                             .child(self.list(list_width, cx)),
                     )
                 })
+                .when(!narrow, |d| d.child(list_splitter(cx)))
                 .when(show_detail, |d| d.child(div().flex_1().min_w_0().h_full().child(detail)))
                 .into_any_element()
         };
@@ -1414,14 +2108,43 @@ impl Render for Shell {
             .flex_col()
             .bg(c.paper)
             .text_color(c.ink)
-            .text_size(px(15.))
-            .line_height(px(22.))
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.input.update(cx, |i, cx| {
-                    i.focus(window, cx);
-                    i.select_all(window, cx);
-                });
+            .text_size(px((15. * self.prefs.font_scale).round()))
+            .line_height(px((22. * self.prefs.font_scale).round()))
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                let Some(which) = this.dragging else { return };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    this.dragging = None;
+                    this.prefs.save();
+                    return;
+                }
+                let x = f32::from(e.position.x);
+                match which {
+                    Splitter::Nav => {
+                        this.prefs.nav_width = x.clamp(170., 420.);
+                    }
+                    Splitter::List => {
+                        let nav_offset = if show_nav {
+                            this.prefs.nav_width + 5.
+                        } else if show_rail {
+                            48.
+                        } else {
+                            0.
+                        };
+                        this.prefs.list_width = Some((x - nav_offset).clamp(260., 680.));
+                    }
+                }
+                cx.notify();
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging.take().is_some() {
+                        this.prefs.save();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)))
             .on_action(cx.listener(|this, _: &FocusList, window, cx| this.enter_list(window, cx)))
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 this.preview.update(cx, |p, cx| p.open_find(window, cx));
@@ -1435,6 +2158,8 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Save, window, cx| this.preview.update(cx, |p, cx| p.save(window, cx))))
             .on_action(cx.listener(|this, _: &Add, window, cx| this.add(window, cx)))
             .on_action(cx.listener(|this, _: &PasteFile, window, cx| this.paste(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNav, _, cx| this.toggle_nav(cx)))
+            .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| ShortcutsDialog::open(window, cx)))
             // 刚按过键时，GPUI 不认悬停，拖进来的文件会没有反应；补一次鼠标移动让它切换过来。
             .on_drag_move(|e: &DragMoveEvent<ExternalPaths>, window, cx| {
                 if window.last_input_was_keyboard() {
@@ -1448,7 +2173,6 @@ impl Render for Shell {
                 this.add_files(paths.paths().to_vec(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
-            .child(self.header(medium, narrow, cx))
             .children(self.notices(cx))
             .child(
                 div()
@@ -1477,6 +2201,6 @@ impl Render for Shell {
                         )
                     }),
             )
-            .child(self.footer(narrow, cx))
+            .child(self.footer(medium, narrow, cx))
     }
 }

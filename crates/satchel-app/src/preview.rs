@@ -2,11 +2,12 @@
 
 use crate::{
     actions::*,
-    assets::file_icon,
+    assets::{file_icon, file_icon_color},
     edit::Original,
     find,
     history::{self, History, HistoryEvent},
     kind::{Kind, Opener},
+    listing::Place,
     load::{self, Content, ENCODINGS, Options, SMALL_TEXT, TextDoc},
     memory,
     picture::{Picture, Zoom},
@@ -14,7 +15,7 @@ use crate::{
     table_view::Sheet,
     theme::{bold, colors, note},
     trace,
-    widgets::{Probe as _, blank, button, focus_ring, tab, tool},
+    widgets::{Probe as _, badge, blank, button, card, focus_ring, icon, tab, tool},
 };
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, EntityId, EntityInputHandler as _, EventEmitter,
@@ -63,6 +64,8 @@ const WRAP_GONE: &str = "内容太大，已关闭自动换行。";
 pub enum PreviewEvent {
     /// 窄窗口里返回列表。
     Back,
+    /// 点击面包屑跳转到对应客户/项目/任务。
+    Navigate(Place),
     // 下面三个由主窗口执行：可能要先问未保存的修改，做完还要提示和提供撤销。
     Relocate,
     Delete,
@@ -171,6 +174,10 @@ pub struct Preview {
     edit: Option<Edit>,
     history: Option<(Entity<History>, Subscription)>,
     copied: bool,
+    copied_content: bool,
+    split_preview: bool,
+    split_md: Option<Entity<TextViewState>>,
+    split_images: Images,
     view: View,
     encoding: &'static str,
     /// 有字节没能解码。
@@ -222,6 +229,10 @@ impl Preview {
             edit: None,
             history: None,
             copied: false,
+            copied_content: false,
+            split_preview: false,
+            split_md: None,
+            split_images: Images::default(),
             view: View::Loading,
             encoding: "",
             lossy: false,
@@ -304,6 +315,9 @@ impl Preview {
         self.wrapped_at = None;
         self.problem = None;
         self.copied = false;
+        self.copied_content = false;
+        self.split_preview = false;
+        self.split_md = None;
         self.tab = Tab::Preview;
         self.history = None;
         if self.file.is_some() {
@@ -468,6 +482,10 @@ impl Preview {
                         e.set_search_query("", true, cx);
                         e.set_search_query(query, true, cx);
                     });
+                }
+                if let (true, Some(md_state), View::Text(editor)) = (this.split_preview, &this.split_md, &this.view) {
+                    let text = editor.read(cx).value().to_string();
+                    md_state.update(cx, |s, cx| s.set_text(&text, cx));
                 }
                 cx.notify();
             }
@@ -1125,7 +1143,37 @@ impl Preview {
     // ---- 绘制 ----
 
     fn header(&self, file: &FileInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
         let opener = Opener::of(&file.name, &self.open_with);
+        let client = file.client.clone();
+        let proj = satchel_core::ProjectName::new(&file.client, &file.project).ok();
+        let task = file.task.clone();
+        let crumb = |id: &'static str, label: String, target: Place| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(c.muted)
+                .hover(|s| s.text_color(c.accent))
+                .child(label)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(PreviewEvent::Navigate(target.clone()))))
+        };
+        let sep = || div().text_color(c.strong_line).child("/");
+        let mut breadcrumbs = div().flex().flex_wrap().items_center().gap(px(5.)).text_size(px(12.)).child(crumb(
+            "crumb-client",
+            client.clone(),
+            Place::Client(client),
+        ));
+        if let Some(p) = proj {
+            let p_name = p.name.clone();
+            breadcrumbs = breadcrumbs
+                .child(sep())
+                .child(crumb("crumb-project", p_name, Place::Project(p.clone())))
+                .child(sep())
+                .child(crumb("crumb-task", task.clone(), Place::Task(p, task)));
+        }
+        if let Some(usage) = file.usage {
+            breadcrumbs = breadcrumbs.child(sep()).child(badge(usage.as_str(), cx));
+        }
         div()
             .flex()
             .flex_wrap()
@@ -1133,18 +1181,36 @@ impl Preview {
             .gap(px(10.))
             .px(px(14.))
             .py(px(10.))
+            .bg(c.card)
             .when(self.alone, |d| {
                 d.child(button("back", "返回").on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Back))))
             })
             .child(
                 div()
-                    .id("file-title")
-                    .test_support()
                     .flex_1()
-                    .min_w(px(140.))
-                    .text_size(px(18.))
-                    .font_weight(bold())
-                    .child(SharedString::from(file.name.clone())),
+                    .min_w(px(160.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(file_icon(&file.name), cx).text_color(file_icon_color(&file.name, c.dark)))
+                            .child(
+                                div()
+                                    .id("file-title")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(17.))
+                                    .font_weight(bold())
+                                    .child(SharedString::from(file.name.clone())),
+                            ),
+                    )
+                    .child(breadcrumbs),
             )
             .child(
                 button("open-external", opener.label())
@@ -1154,7 +1220,7 @@ impl Preview {
             .child(
                 button("relocate", "改名或移动").on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Relocate))),
             )
-            .child(button("delete", "删除").on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Delete))))
+            .child(button("delete", "删除").danger().on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Delete))))
     }
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1203,6 +1269,7 @@ impl Preview {
         let kind = Kind::of(&file.name);
         let shown = self.tab == Tab::Preview;
         let text = shown && matches!(self.view, View::Text(_));
+        let editing = self.edit.as_ref().filter(|_| shown);
         let reading = shown && self.edit.is_none();
         let editable = !matches!(kind, Kind::Image | Kind::External);
         let why_not = self.readonly_reason(file);
@@ -1236,8 +1303,25 @@ impl Preview {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .ml_auto()
-                    .gap(px(4.))
+                    .gap(px(6.))
+                    .when_some(editing, |d, edit| {
+                        let state = match () {
+                            _ if edit.saving => "正在保存……",
+                            _ if self.dirty(cx) => "有未保存的修改",
+                            _ => "保存时会先留下修改前的版本",
+                        };
+                        d.child(
+                            note(cx)
+                                .id("edit-state")
+                                .role(Role::Status)
+                                .aria_label(state)
+                                .test_support()
+                                .mr(px(4.))
+                                .child(state),
+                        )
+                    })
                     .when(reading && (self.undecided || !self.encoding.is_empty()), |d| {
                         let chosen = self.options.encoding;
                         d.child(
@@ -1281,6 +1365,23 @@ impl Preview {
                             },
                         )))
                     })
+                    .when(reading && matches!(self.view, View::Text(_) | View::Markdown(_)), |d| {
+                        d.child(
+                            tool("copy-content", if self.copied_content { "已复制" } else { "复制内容" }, None)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let text = match &this.view {
+                                        View::Text(editor) => Some(editor.read(cx).value().to_string()),
+                                        View::Markdown(md) => Some(md.text.to_string()),
+                                        _ => None,
+                                    };
+                                    if let Some(text) = text {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        this.copied_content = true;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
                     .when(reading && editable, |d| {
                         d.child(
                             tool("edit", "编辑", None)
@@ -1288,42 +1389,93 @@ impl Preview {
                                 .when_some(why_not, |b, why| b.tooltip(why))
                                 .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
                         )
+                    })
+                    .when_some(editing, |d, edit| {
+                        let is_md = kind == Kind::Markdown;
+                        let saving = edit.saving;
+                        let blocked = edit.saving || edit.clash.is_some();
+                        d.when(is_md, |d| {
+                            d.child(tool("edit-split", "分栏预览", Some(self.split_preview)).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.split_preview = !this.split_preview;
+                                    if this.split_preview
+                                        && let View::Text(editor) = &this.view
+                                    {
+                                        let text = editor.read(cx).value().to_string();
+                                        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                                        this.split_md = Some(state);
+                                    } else {
+                                        this.split_md = None;
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                        })
+                        .child(
+                            button("edit-cancel", "取消")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .disabled(saving)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Leave))),
+                        )
+                        .child(
+                            button("edit-save", "保存")
+                                .primary()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .tooltip("Ctrl+S")
+                                .disabled(blocked)
+                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        )
                     }),
             )
     }
 
-    /// 编辑器下面的一栏：状态、取消和保存。
-    fn edit_bar(&self, edit: &Edit, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colors(cx);
-        let state = match () {
-            _ if edit.saving => "正在保存……",
-            _ if self.dirty(cx) => "有未保存的修改",
-            _ => "保存时会先留下修改前的版本",
+    fn paste_markdown_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(file) = self.file.clone() else { return false };
+        if self.edit.is_none() || Kind::of(&file.name) != Kind::Markdown {
+            return false;
+        }
+        let Some(crate::forms::Picture(bytes, ext)) = crate::forms::clipboard_picture(cx) else {
+            return false;
         };
-        div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .px(px(14.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(c.line)
-            .bg(c.band)
-            .child(note(cx).id("edit-state").role(Role::Status).aria_label(state).test_support().flex_1().child(state))
-            .child(
-                button("edit-cancel", "取消")
-                    .disabled(edit.saving)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Leave))),
-            )
-            .child(
-                button("edit-save", "保存")
-                    .primary()
-                    .tooltip("Ctrl+S")
-                    .disabled(edit.saving || edit.clash.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
+        let Ok(project) = satchel_core::ProjectName::new(&file.client, &file.project) else {
+            return false;
+        };
+        let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let img_name = format!("截图-{stamp}.{ext}");
+        let new = NewFile {
+            project: Some(project),
+            task: Some(file.task.clone()),
+            usage: file.usage.or(Some(satchel_core::Usage::Document)),
+            name: Some(img_name),
+            tags: Vec::new(),
+            remove_source: false,
+        };
+        let store = self.store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let work = async move { store.run(|s| s.add(Source::Reader(&mut &bytes[..]), &new)) };
+            let result = cx.background_executor().spawn(work).await;
+            _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(added) => {
+                    let snippet = format!("![截图]({})", added.file.name);
+                    if let View::Text(editor) = &this.view {
+                        editor.update(cx, |e, cx| e.insert(&snippet, window, cx));
+                        if let (true, Some(md_state)) = (this.split_preview, &this.split_md) {
+                            let text = editor.read(cx).value().to_string();
+                            md_state.update(cx, |s, cx| s.set_text(&text, cx));
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.problem = Some(format!("图片没能插入：{e}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     /// 编辑期间文件被改或不见了：说明情况，给出两条都不丢内容的路。
@@ -1457,17 +1609,58 @@ impl Preview {
             View::Unavailable(reason) => self.unavailable(file, reason, cx).into_any_element(),
             View::Text(editor) => {
                 let this = cx.entity().downgrade();
-                Editor::new(editor)
+                let ed = Editor::new(editor)
                     .h(relative(1.))
                     .bordered(false)
                     .readonly(self.edit.as_ref().is_none_or(|e| e.saving))
                     .aria_label(file.name.clone())
-                    // 有文字就照常粘贴；没有文字时不能毫无反应，交给主窗口。
-                    .on_paste(move |item, _, cx| {
+                    // 有文字就照常粘贴；没有文字时，编辑 Markdown 直接存图并插链接，其余交给主窗口。
+                    .on_paste(move |item, window, cx| {
                         let textless = item.text().is_none_or(|t| t.is_empty());
-                        textless && this.update(cx, |_, cx| cx.emit(PreviewEvent::PasteImage)).is_ok()
-                    })
-                    .into_any_element()
+                        if !textless {
+                            return false;
+                        }
+                        if this.update(cx, |p, cx| p.paste_markdown_image(window, cx)).unwrap_or(false) {
+                            return true;
+                        }
+                        this.update(cx, |_, cx| cx.emit(PreviewEvent::PasteImage)).is_ok()
+                    });
+                if self.edit.is_some()
+                    && self.split_preview
+                    && let Some(md_state) = &self.split_md
+                {
+                    let c = colors(cx);
+                    let root = self.root.clone();
+                    let file_clone = file.clone();
+                    let images = self.split_images.clone();
+                    let this_id = cx.entity_id();
+                    let theme = Theme::global(cx);
+                    let style = TextViewStyle {
+                        heading_base_font_size: px(15.),
+                        highlight_theme: theme.highlight_theme.clone() as Arc<HighlightTheme>,
+                        is_dark: c.dark,
+                        ..TextViewStyle::default()
+                    }
+                    .paragraph_gap(rems(0.7));
+                    let preview_pane = div().flex_1().min_w_0().h_full().border_l_1().border_color(c.line).child(
+                        TextView::new(md_state)
+                            .size_full()
+                            .scrollable(true)
+                            .selectable(true)
+                            .style(style)
+                            .image_source(move |uri| image_source(&root, &file_clone, uri, &images, this_id))
+                            .px(px(16.))
+                            .py(px(14.)),
+                    );
+                    div()
+                        .size_full()
+                        .flex()
+                        .child(div().flex_1().min_w_0().h_full().child(ed))
+                        .child(preview_pane)
+                        .into_any_element()
+                } else {
+                    ed.into_any_element()
+                }
             }
             View::Markdown(md) => self.markdown(md, file, cx).into_any_element(),
             View::Table(table) => {
@@ -1561,6 +1754,21 @@ impl Preview {
                 }),
             )
         });
+        let step_zoom = |delta: i32, this: &mut Self, window: &Window, cx: &mut Context<Self>| {
+            if let View::Picture(p) = &this.view {
+                let factor = window.scale_factor();
+                let current = p.borrow().percent(factor) as i32;
+                let next = (current + delta).clamp(25, 400) as u32;
+                p.borrow_mut().set_zoom(Zoom::Percent(next), factor);
+                cx.notify();
+            }
+        };
+        let zoom_out = button("zoom-out", "−").tooltip("缩小").on_click(cx.listener(move |this, _, window, cx| {
+            step_zoom(-25, this, window, cx);
+        }));
+        let zoom_in = button("zoom-in", "+").tooltip("放大").on_click(cx.listener(move |this, _, window, cx| {
+            step_zoom(25, this, window, cx);
+        }));
         let paint = picture.clone();
         let this = cx.entity_id();
         div()
@@ -1576,8 +1784,10 @@ impl Preview {
                     .gap(px(8.))
                     .px(px(14.))
                     .py(px(12.))
+                    .child(zoom_out)
+                    .child(zoom_in)
                     .children(buttons)
-                    .child(note(cx).child(format!("{size}，显示为 {percent}%"))),
+                    .child(note(cx).child(format!("{size}，显示为 {percent}%（Ctrl+滚轮缩放，双击适应宽度）"))),
             )
             .child(
                 div()
@@ -1592,7 +1802,15 @@ impl Preview {
                     .cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            if e.click_count == 2 {
+                                if let View::Picture(p) = &this.view {
+                                    p.borrow_mut().set_zoom(Zoom::FitWidth, window.scale_factor());
+                                    this.drag = None;
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             this.drag = Some(e.position);
                             cx.notify();
                         }),
@@ -1617,7 +1835,16 @@ impl Preview {
                     )
                     .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                         if let View::Picture(p) = &this.view {
-                            p.borrow_mut().pan(e.delta.pixel_delta(LINE), window.scale_factor());
+                            let factor = window.scale_factor();
+                            let delta = e.delta.pixel_delta(LINE);
+                            if e.modifiers.control {
+                                let step = if f32::from(delta.y) > 0. { 15 } else { -15 };
+                                let current = p.borrow().percent(factor) as i32;
+                                let next = (current + step).clamp(25, 400) as u32;
+                                p.borrow_mut().set_zoom(Zoom::Percent(next), factor);
+                            } else {
+                                p.borrow_mut().pan(delta, factor);
+                            }
                             cx.notify();
                         }
                     }))
@@ -1649,42 +1876,39 @@ impl Preview {
             ("大小", load::size(file.size)),
             ("旧版本", if file.keeps_versions { "修改时会保留" } else { "这类文件不保留" }.into()),
         ];
-        div()
-            .id("info")
-            .test_support()
-            .size_full()
-            .overflow_y_scrollbar()
-            .px(px(18.))
-            .py(px(12.))
-            .children(rows.into_iter().map(|(label, value)| {
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .py(px(7.))
-                    .border_b_1()
-                    .border_color(c.line)
-                    .child(note(cx).w(px(64.)).flex_none().child(label))
-                    .child(div().flex_1().min_w_0().child(value))
-            }))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .pt(px(12.))
-                    .child(
-                        button("retag", "修改用途和标签")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Relocate))),
-                    )
-                    .child(button("copy-path", if self.copied { "已复制" } else { "复制路径" }).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(file) = &this.file {
-                                cx.write_to_clipboard(ClipboardItem::new_string(file.path.display().to_string()));
-                                this.copied = true;
-                                cx.notify();
-                            }
-                        },
-                    ))),
-            )
+        div().id("info").test_support().size_full().overflow_y_scrollbar().px(px(18.)).py(px(16.)).child(
+            card(cx)
+                .w_full()
+                .children(rows.into_iter().map(|(label, value)| {
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .py(px(6.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .child(note(cx).w(px(72.)).flex_none().child(label))
+                        .child(div().flex_1().min_w_0().child(value))
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .pt(px(8.))
+                        .child(
+                            button("retag", "修改用途和标签")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(PreviewEvent::Relocate))),
+                        )
+                        .child(button("copy-path", if self.copied { "已复制" } else { "复制路径" }).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(file) = &this.file {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(file.path.display().to_string()));
+                                    this.copied = true;
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                ),
+        )
     }
 }
 
@@ -1705,7 +1929,6 @@ impl Render for Preview {
         };
         let edit = self.edit.as_ref().filter(|_| self.tab == Tab::Preview);
         let clash = edit.and_then(|edit| self.clash_bar(edit, cx).map(IntoElement::into_any_element));
-        let edit = edit.map(|edit| self.edit_bar(edit, cx).into_any_element());
         let focus = self.focus_target(cx);
         let own_focus = focus != self.body;
         base.child(self.header(&file, cx))
@@ -1748,7 +1971,6 @@ impl Render for Preview {
                     .child(body)
                     .child(focus_ring(&focus)),
             )
-            .children(edit)
             .child(trace::first_paint(matches!(self.view, View::Loading)))
             .into_any_element()
     }

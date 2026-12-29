@@ -30,7 +30,7 @@ impl Place {
         (self.project().cloned(), task)
     }
 
-    fn project(&self) -> Option<&ProjectName> {
+    pub fn project(&self) -> Option<&ProjectName> {
         match self {
             Place::Project(p) | Place::Task(p, _) => Some(p),
             _ => None,
@@ -142,6 +142,31 @@ impl Period {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    ChangedDesc,
+    NameAsc,
+    SizeDesc,
+    AddedDesc,
+    SourceAsc,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 5] =
+        [SortOrder::ChangedDesc, SortOrder::NameAsc, SortOrder::SizeDesc, SortOrder::AddedDesc, SortOrder::SourceAsc];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::ChangedDesc => "最近修改",
+            SortOrder::NameAsc => "文件名",
+            SortOrder::SizeDesc => "文件大小",
+            SortOrder::AddedDesc => "存入时间",
+            SortOrder::SourceAsc => "来源",
+        }
+    }
+}
+
 /// 列表的条件。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
@@ -150,17 +175,21 @@ pub struct Query {
     /// 要同时带有这些标签。
     pub tags: Vec<String>,
     pub period: Period,
+    /// 按来源筛选。
+    pub source: Option<String>,
+    pub sort: SortOrder,
 }
 
 impl Query {
     /// 收在“筛选”菜单里的条件有几个。
     pub fn extra_filters(&self) -> usize {
-        self.tags.len() + usize::from(self.period != Period::All)
+        self.tags.len() + usize::from(self.period != Period::All) + usize::from(self.source.is_some())
     }
 
     pub fn clear_extra(&mut self) {
         self.tags.clear();
         self.period = Period::All;
+        self.source = None;
     }
 
     pub fn toggle_tag(&mut self, tag: &str) {
@@ -168,6 +197,25 @@ impl Query {
             Some(i) => _ = self.tags.remove(i),
             None => self.tags.push(tag.to_owned()),
         }
+    }
+
+    pub fn accepts_extra(&self, file: &FileInfo) -> bool {
+        self.source.as_ref().is_none_or(|s| &file.source == s)
+    }
+
+    /// 当前位置里用到的来源和文件数，多的在前。
+    pub fn sources_here(&self, overview: &Overview) -> Vec<(String, usize)> {
+        let here = self.place_filter(&self.place);
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        if let Some(selected) = &self.source {
+            counts.insert(selected.as_str(), 0);
+        }
+        for file in overview.files.iter().filter(|f| here.accepts(f)) {
+            *counts.entry(file.source.as_str()).or_default() += 1;
+        }
+        let mut sources: Vec<_> = counts.into_iter().map(|(s, n)| (s.to_owned(), n)).collect();
+        sources.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        sources
     }
 
     pub fn filter(&self) -> Filter {
@@ -230,7 +278,7 @@ pub struct Row {
 
 impl Row {
     pub fn height(&self) -> Pixels {
-        px(if self.found { 36. + 20. * (1 + self.lines.len()) as f32 + 6. } else { 36. })
+        px(if self.found { 56. + 20. * self.lines.len() as f32 + 6. } else { 56. })
     }
 
     /// 正文里命中的第一个词，打开后在文件里接着找它。
@@ -263,16 +311,31 @@ impl Listing {
 
     pub fn browse(&mut self, overview: &Overview) {
         let filter = self.query.filter();
-        let files = overview.files.iter().filter(|f| filter.accepts(f));
-        self.rows = files.map(|f| Row { file: f.clone(), found: false, lines: Vec::new() }).collect();
+        let mut files: Vec<FileInfo> =
+            overview.files.iter().filter(|f| filter.accepts(f) && self.query.accepts_extra(f)).cloned().collect();
+        match self.query.sort {
+            SortOrder::ChangedDesc => files.sort_by(|a, b| b.changed_at.cmp(&a.changed_at).then(a.name.cmp(&b.name))),
+            SortOrder::NameAsc => {
+                files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.name.cmp(&b.name)))
+            }
+            SortOrder::SizeDesc => files.sort_by(|a, b| b.size.cmp(&a.size).then(a.name.cmp(&b.name))),
+            SortOrder::AddedDesc => files.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(a.name.cmp(&b.name))),
+            SortOrder::SourceAsc => files.sort_by(|a, b| a.source.cmp(&b.source).then(b.changed_at.cmp(&a.changed_at))),
+        }
+        self.rows = files.into_iter().map(|file| Row { file, found: false, lines: Vec::new() }).collect();
         self.total = self.rows.len();
         self.terms.clear();
     }
 
     pub fn found(&mut self, terms: Vec<String>, result: SearchResult) {
-        self.total = result.total;
         self.partial = result.partially_indexed.len();
-        self.rows = result.hits.into_iter().map(|h| Row { file: h.file, found: true, lines: h.lines }).collect();
+        self.rows = result
+            .hits
+            .into_iter()
+            .filter(|h| self.query.accepts_extra(&h.file))
+            .map(|h| Row { file: h.file, found: true, lines: h.lines })
+            .collect();
+        self.total = if self.query.source.is_some() { self.rows.len() } else { result.total };
         self.terms = terms;
     }
 
@@ -323,6 +386,8 @@ pub struct NavItem {
     pub place: Place,
     pub label: String,
     pub count: usize,
+    pub expandable: bool,
+    pub expanded: bool,
 }
 
 /// 登记过的项目，加上有任务目录但没登记的，免得里面的文件找不到。
@@ -336,33 +401,95 @@ fn tasks(overview: &Overview, project: &ProjectName) -> Vec<String> {
     overview.tasks.iter().filter(|(p, _)| p == project).map(|(_, t)| t.clone()).collect()
 }
 
-/// 客户、项目，以及当前项目的任务。
+/// 客户、项目，以及当前项目的任务（默认展开当前项目）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn nav_items(overview: &Overview, here: &Place) -> Vec<NavItem> {
+    nav_items_tree(overview, here, &BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new(), "")
+}
+
+/// 支持客户折叠、多项目同时展开、当前项目手动折叠以及树内快速过滤的导航条目。
+pub fn nav_items_tree(
+    overview: &Overview,
+    here: &Place,
+    collapsed_clients: &BTreeSet<String>,
+    expanded_projects: &BTreeSet<ProjectName>,
+    collapsed_projects: &BTreeSet<ProjectName>,
+    filter: &str,
+) -> Vec<NavItem> {
     let mut by_client: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_project: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    let mut by_task: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_task: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
     for f in &overview.files {
         *by_client.entry(&f.client).or_default() += 1;
         *by_project.entry((&f.client, &f.project)).or_default() += 1;
-        if here.project().is_some_and(|p| p.client == f.client && p.name == f.project) {
-            *by_task.entry(&f.task).or_default() += 1;
-        }
+        *by_task.entry((&f.client, &f.project, &f.task)).or_default() += 1;
     }
-    let mut items = vec![NavItem { place: Place::All, label: "全部文件".into(), count: overview.files.len() }];
-    let mut client = None;
+    let q = filter.trim().to_lowercase();
+    let filtering = !q.is_empty();
+    let mut items = vec![NavItem {
+        place: Place::All,
+        label: "全部文件".into(),
+        count: overview.files.len(),
+        expandable: false,
+        expanded: false,
+    }];
+    let mut by_client_projects: BTreeMap<String, Vec<ProjectName>> = BTreeMap::new();
     for project in projects(overview) {
-        if client.as_ref() != Some(&project.client) {
-            client = Some(project.client.clone());
-            let count = by_client.get(project.client.as_str()).copied().unwrap_or(0);
-            items.push(NavItem { place: Place::Client(project.client.clone()), label: project.client.clone(), count });
-        }
-        let count = by_project.get(&(project.client.as_str(), project.name.as_str())).copied().unwrap_or(0);
-        items.push(NavItem { place: Place::Project(project.clone()), label: project.name.clone(), count });
-        if here.project() == Some(&project) {
-            for task in tasks(overview, &project) {
-                let count = by_task.get(task.as_str()).copied().unwrap_or(0);
-                items.push(NavItem { place: Place::Task(project.clone(), task.clone()), label: task, count });
+        by_client_projects.entry(project.client.clone()).or_default().push(project);
+    }
+    for (client_name, client_projects) in by_client_projects {
+        let client_matches = !filtering || client_name.to_lowercase().contains(&q);
+        let mut child_items = Vec::new();
+        let client_collapsed = !filtering && collapsed_clients.contains(&client_name);
+        for project in client_projects {
+            let proj_tasks = tasks(overview, &project);
+            let proj_matches = client_matches || project.name.to_lowercase().contains(&q);
+            let matching_tasks: Vec<String> =
+                proj_tasks.iter().filter(|t| proj_matches || t.to_lowercase().contains(&q)).cloned().collect();
+            if filtering && !proj_matches && matching_tasks.is_empty() {
+                continue;
             }
+            let has_tasks = !proj_tasks.is_empty();
+            let auto_open = here.project() == Some(&project) && !collapsed_projects.contains(&project);
+            let expanded = has_tasks && (filtering || auto_open || expanded_projects.contains(&project));
+            let count = by_project.get(&(project.client.as_str(), project.name.as_str())).copied().unwrap_or(0);
+            child_items.push(NavItem {
+                place: Place::Project(project.clone()),
+                label: project.name.clone(),
+                count,
+                expandable: has_tasks,
+                expanded,
+            });
+            if expanded {
+                let shown_tasks = if filtering && !proj_matches { matching_tasks } else { proj_tasks };
+                for task in shown_tasks {
+                    let count = by_task
+                        .get(&(project.client.as_str(), project.name.as_str(), task.as_str()))
+                        .copied()
+                        .unwrap_or(0);
+                    child_items.push(NavItem {
+                        place: Place::Task(project.clone(), task.clone()),
+                        label: task,
+                        count,
+                        expandable: false,
+                        expanded: false,
+                    });
+                }
+            }
+        }
+        if filtering && !client_matches && child_items.is_empty() {
+            continue;
+        }
+        let count = by_client.get(client_name.as_str()).copied().unwrap_or(0);
+        items.push(NavItem {
+            place: Place::Client(client_name.clone()),
+            label: client_name,
+            count,
+            expandable: true,
+            expanded: !client_collapsed,
+        });
+        if !client_collapsed {
+            items.extend(child_items);
         }
     }
     items
@@ -460,6 +587,17 @@ mod tests {
         let expanded = labels(&Place::Project(name("甲方/报表")));
         assert!(expanded.contains(&("日报".into(), 2)) && expanded.contains(&("空任务".into(), 0)));
         assert!(!expanded.iter().any(|(l, _)| l == "能耗"));
+        // 当前选中的项目也能手动折叠。
+        let collapsed: BTreeSet<ProjectName> = [name("甲方/报表")].into();
+        let folded = nav_items_tree(
+            &overview(),
+            &Place::Project(name("甲方/报表")),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &collapsed,
+            "",
+        );
+        assert!(!folded.iter().any(|i| i.label == "日报"));
     }
 
     #[test]

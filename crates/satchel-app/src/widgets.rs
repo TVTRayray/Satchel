@@ -97,18 +97,58 @@ pub fn heading(text: impl Into<SharedString>) -> gpui_kit::Div {
     div().text_size(px(18.)).line_height(px(24.)).font_weight(bold()).child(text.into())
 }
 
+/// 直角冷灰分区卡片容器。
+pub fn card(cx: &App) -> gpui_kit::Div {
+    let c = colors(cx);
+    div().bg(c.card).border_1().border_color(c.line).p(px(16.)).flex().flex_col().gap(px(10.))
+}
+
+/// 精致键帽（无圆角，带底边立体感）。
+pub fn kbd(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    let c = colors(cx);
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .bg(c.card)
+        .border_1()
+        .border_b_2()
+        .border_color(c.strong_line)
+        .font_family(gpui_kit::component::Theme::global(cx).mono_font_family.clone())
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(c.muted)
+        .child(text.into())
+}
+
+/// 紧凑直角标签/计数徽章。
+pub fn badge(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    let c = colors(cx);
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .bg(c.band)
+        .border_1()
+        .border_color(c.line)
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .text_color(c.muted)
+        .child(text.into())
+}
+
 /// 空的时候居中显示的说明。
 pub fn blank(title: impl Into<SharedString>, hint: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    let c = colors(cx);
     div()
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(4.))
+        .gap(px(6.))
         .px(px(24.))
-        .py(px(48.))
+        .py(px(52.))
         .text_center()
-        .child(div().font_weight(bold()).child(title.into()))
-        .child(div().text_color(colors(cx).muted).child(hint.into()))
+        .child(div().font_weight(bold()).text_color(c.ink).child(title.into()))
+        .child(div().text_size(crate::theme::SMALL).text_color(c.muted).child(hint.into()))
 }
 
 pub fn icon(name: impl Into<Icon>, cx: &App) -> Icon {

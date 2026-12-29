@@ -355,6 +355,54 @@ impl Render for Where {
                 .test_support()
         });
         let usages = div().flex().flex_wrap().gap_x(px(16.)).children(usages.collect::<Vec<_>>());
+        let current_tags: BTreeSet<String> = self
+            .tags
+            .read(cx)
+            .value()
+            .split([',', '，', '、'])
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut tag_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for f in &self.overview.files {
+            if self.project.as_ref().is_none_or(|p| p.client == f.client && p.name == f.project) {
+                for t in &f.tags {
+                    *tag_counts.entry(t.as_str()).or_default() += 1;
+                }
+            }
+        }
+        let mut suggestions: Vec<(&str, usize)> =
+            tag_counts.into_iter().filter(|(t, _)| !current_tags.contains(*t)).collect();
+        suggestions.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        suggestions.truncate(10);
+        let tags_input = self.tags.clone();
+        let c = colors(cx);
+        let chips = (!suggestions.is_empty()).then(|| {
+            let items = suggestions.into_iter().enumerate().map(|(i, (tag, _))| {
+                let tag_owned = tag.to_owned();
+                let tags_input = tags_input.clone();
+                div()
+                    .id(("tag-suggest", i))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .border_1()
+                    .border_color(c.line)
+                    .bg(c.band)
+                    .text_size(crate::theme::SMALL)
+                    .text_color(c.muted)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.hover).text_color(c.ink))
+                    .child(format!("+ {tag}"))
+                    .on_click(move |_, window, cx| {
+                        tags_input.update(cx, |input, cx| {
+                            let old = input.value().trim().to_owned();
+                            let next = if old.is_empty() { tag_owned.clone() } else { format!("{old}，{tag_owned}") };
+                            input.set_value(next, window, cx);
+                        });
+                    })
+            });
+            div().flex().flex_wrap().gap(px(6.)).pt(px(2.)).children(items)
+        });
         div()
             .flex()
             .flex_col()
@@ -362,7 +410,11 @@ impl Render for Where {
             .child(field("项目", div().flex().child(project), cx))
             .child(field("任务（填新名字就会新建）", task, cx))
             .child(field("用途", usages, cx))
-            .child(field("标签（用逗号分隔）", text_field(&self.tags, "tags", "标签", cx), cx))
+            .child(field(
+                "标签（用逗号分隔）",
+                div().flex().flex_col().gap(px(4.)).child(text_field(&self.tags, "tags", "标签", cx)).children(chips),
+                cx,
+            ))
     }
 }
 
@@ -1042,6 +1094,7 @@ type UseName = Box<dyn FnOnce(String, &mut Window, &mut App)>;
 /// 恢复到原位置时名字被占用了，换一个再恢复。
 pub struct NameForm {
     text: String,
+    field_label: &'static str,
     name: Entity<InputState>,
     ok: &'static str,
     act: Option<UseName>,
@@ -1064,6 +1117,20 @@ impl NameForm {
         window: &mut Window,
         cx: &mut App,
     ) {
+        Self::open_labeled(title, text, "文件名", name, ok, act, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_labeled(
+        title: &'static str,
+        text: String,
+        field_label: &'static str,
+        name: String,
+        ok: &'static str,
+        act: impl FnOnce(String, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let name = entry(name, window, cx);
         let form = cx.new(|cx| {
             let _enter = cx.subscribe_in(&name, window, |this: &mut NameForm, _, event, window, cx| {
@@ -1071,7 +1138,7 @@ impl NameForm {
                     this.submit(window, cx);
                 }
             });
-            NameForm { text, name, ok, act: Some(Box::new(act)), _enter }
+            NameForm { text, field_label, name, ok, act: Some(Box::new(act)), _enter }
         });
         show(title, &form, |_| false, window, cx);
     }
@@ -1096,8 +1163,8 @@ impl Render for NameForm {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().font_weight(bold()).child(self.text.clone()))
-            .child(field("文件名", text_field(&self.name, "new-name", "文件名", cx), cx))
+            .when(!self.text.is_empty(), |d| d.child(div().font_weight(bold()).child(self.text.clone())))
+            .child(field(self.field_label, text_field(&self.name, "new-name", self.field_label, cx), cx))
             .child(
                 footer().child(button("form-cancel", "取消").on_click(|_, window, cx| window.close_dialog(cx))).child(
                     button("form-ok", self.ok)
@@ -1105,5 +1172,387 @@ impl Render for NameForm {
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 ),
             )
+    }
+}
+
+// ---- 移动任务 ----
+
+type MoveTaskAct = Box<dyn FnOnce(ProjectName, String, &mut Window, &mut App)>;
+
+pub struct TaskMoveForm {
+    projects: Vec<ProjectName>,
+    project: ProjectName,
+    task: Entity<InputState>,
+    act: Option<MoveTaskAct>,
+    _keep: Vec<Subscription>,
+}
+
+impl Focusable for TaskMoveForm {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.task.focus_handle(cx)
+    }
+}
+
+impl TaskMoveForm {
+    pub fn open(
+        overview: Rc<Overview>,
+        from_project: ProjectName,
+        from_task: String,
+        act: impl FnOnce(ProjectName, String, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut projects: BTreeSet<ProjectName> = overview.projects.iter().map(|p| p.name.clone()).collect();
+        let clients: Vec<_> = projects.iter().map(|p| p.client.clone()).collect();
+        projects.extend(clients.iter().filter_map(|c| ProjectName::new(c, SHARED_PROJECT).ok()));
+        projects.insert(from_project.clone());
+        let task = entry(from_task, window, cx);
+        let form = cx.new(|cx| {
+            let enter = cx.subscribe_in(&task, window, |this: &mut TaskMoveForm, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
+            });
+            TaskMoveForm {
+                projects: projects.into_iter().collect(),
+                project: from_project,
+                task,
+                act: Some(Box::new(act)),
+                _keep: vec![enter, hold_focus(window, cx)],
+            }
+        });
+        show("改名或移动任务", &form, |_| false, window, cx);
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.task.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let project = self.project.clone();
+        if let Some(act) = self.act.take() {
+            window.close_dialog(cx);
+            window.defer(cx, move |window, cx| act(project, name, window, cx));
+        }
+    }
+}
+
+impl Render for TaskMoveForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = format!("{} / {}", self.project.client, self.project.name);
+        let (this, projects, chosen) = (cx.entity().downgrade(), self.projects.clone(), self.project.clone());
+        let project = button("task-move-project", shown).dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+            projects.iter().fold(menu.scrollable(true).max_h(px(320.)), |menu, project| {
+                let (this, project) = (this.clone(), project.clone());
+                let label = format!("{} / {}", project.client, project.name);
+                menu.item(PopupMenuItem::new(label).checked(chosen == project).on_click(move |_, _, cx| {
+                    _ = this.update(cx, |this, cx| {
+                        this.project = project.clone();
+                        cx.notify();
+                    });
+                }))
+            })
+        });
+        div()
+            .id("task-move-form")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(field("目标项目", div().flex().child(project), cx))
+            .child(field("任务名称", text_field(&self.task, "task-move-name", "任务名称", cx), cx))
+            .child(
+                footer().child(button("form-cancel", "取消").on_click(|_, window, cx| window.close_dialog(cx))).child(
+                    button("form-ok", "确定")
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                ),
+            )
+    }
+}
+
+// ---- 批量移动 ----
+
+type BatchMoveAct = Box<dyn FnOnce(ProjectName, String, Option<Usage>, &mut Window, &mut App)>;
+
+pub struct BatchMoveForm {
+    count: usize,
+    place: Entity<Where>,
+    problem: Option<String>,
+    act: Option<BatchMoveAct>,
+    focus: FocusHandle,
+    _keep: Vec<Subscription>,
+}
+
+impl Focusable for BatchMoveForm {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl BatchMoveForm {
+    pub fn open(
+        overview: Rc<Overview>,
+        preset: Preset,
+        count: usize,
+        act: impl FnOnce(ProjectName, String, Option<Usage>, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let form = cx.new(|cx| {
+            let place = cx.new(|cx| Where::new(overview, preset, true, window, cx));
+            let task = place.read(cx).task.clone();
+            let enter = cx.subscribe_in(&task, window, |this: &mut BatchMoveForm, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
+            });
+            BatchMoveForm {
+                count,
+                place,
+                problem: None,
+                act: Some(Box::new(act)),
+                focus: cx.focus_handle(),
+                _keep: vec![enter, hold_focus(window, cx)],
+            }
+        });
+        show("批量移动文件", &form, |_| false, window, cx);
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let spot = match self.place.read(cx).read(cx) {
+            Ok(spot) => spot,
+            Err(e) => {
+                self.problem = Some(e);
+                return cx.notify();
+            }
+        };
+        if let Some(act) = self.act.take() {
+            window.close_dialog(cx);
+            window.defer(cx, move |window, cx| act(spot.project, spot.task, spot.usage, window, cx));
+        }
+    }
+}
+
+impl Render for BatchMoveForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("batch-move-form")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                note(cx)
+                    .child(format!("将选中的 {} 个文件移动到以下位置（用途选“按类型”则保持各自原用途）：", self.count)),
+            )
+            .child(self.place.clone())
+            .children(self.problem.as_ref().map(|p| problem(p, cx)))
+            .child(
+                footer().child(button("form-cancel", "取消").on_click(|_, window, cx| window.close_dialog(cx))).child(
+                    button("form-ok", format!("移动 {} 个文件", self.count))
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                ),
+            )
+    }
+}
+
+// ---- 批量打标签 ----
+
+type BatchTagAct = Box<dyn FnOnce(Vec<String>, Vec<String>, &mut Window, &mut App)>;
+
+pub struct BatchTagForm {
+    count: usize,
+    add: Entity<InputState>,
+    remove: Entity<InputState>,
+    suggestions: Vec<String>,
+    act: Option<BatchTagAct>,
+    _keep: Vec<Subscription>,
+}
+
+impl Focusable for BatchTagForm {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.add.focus_handle(cx)
+    }
+}
+
+impl BatchTagForm {
+    pub fn open(
+        overview: &Overview,
+        count: usize,
+        act: impl FnOnce(Vec<String>, Vec<String>, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for f in &overview.files {
+            for t in &f.tags {
+                *counts.entry(t.as_str()).or_default() += 1;
+            }
+        }
+        let mut suggestions: Vec<_> = counts.into_iter().collect();
+        suggestions.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let suggestions: Vec<String> = suggestions.into_iter().take(12).map(|(t, _)| t.to_owned()).collect();
+        let add = entry("", window, cx);
+        let remove = entry("", window, cx);
+        let form = cx.new(|cx| {
+            let e1 = cx.subscribe_in(&add, window, |this: &mut BatchTagForm, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
+            });
+            let e2 = cx.subscribe_in(&remove, window, |this: &mut BatchTagForm, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
+            });
+            BatchTagForm {
+                count,
+                add,
+                remove,
+                suggestions,
+                act: Some(Box::new(act)),
+                _keep: vec![e1, e2, hold_focus(window, cx)],
+            }
+        });
+        show("批量修改标签", &form, |_| false, window, cx);
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parse = |input: &Entity<InputState>| -> Vec<String> {
+            input
+                .read(cx)
+                .value()
+                .split([',', '，', '、'])
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let (add, remove) = (parse(&self.add), parse(&self.remove));
+        if let Some(act) = self.act.take() {
+            window.close_dialog(cx);
+            window.defer(cx, move |window, cx| act(add, remove, window, cx));
+        }
+    }
+}
+
+impl Render for BatchTagForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let add_input = self.add.clone();
+        let chips = (!self.suggestions.is_empty()).then(|| {
+            let items = self.suggestions.iter().enumerate().map(|(i, tag)| {
+                let tag_owned = tag.clone();
+                let add_input = add_input.clone();
+                div()
+                    .id(("batch-tag-suggest", i))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .border_1()
+                    .border_color(c.line)
+                    .bg(c.band)
+                    .text_size(crate::theme::SMALL)
+                    .text_color(c.muted)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.hover).text_color(c.ink))
+                    .child(format!("+ {tag}"))
+                    .on_click(move |_, window, cx| {
+                        add_input.update(cx, |input, cx| {
+                            let old = input.value().trim().to_owned();
+                            let next = if old.is_empty() { tag_owned.clone() } else { format!("{old}，{tag_owned}") };
+                            input.set_value(next, window, cx);
+                        });
+                    })
+            });
+            div().flex().flex_wrap().gap(px(6.)).children(items)
+        });
+        div()
+            .id("batch-tag-form")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(note(cx).child(format!("对选中的 {} 个文件批量添加或移除标签（用逗号分隔）：", self.count)))
+            .child(field("添加标签", text_field(&self.add, "batch-add-tags", "添加标签", cx), cx))
+            .children(chips)
+            .child(field("移除标签", text_field(&self.remove, "batch-remove-tags", "移除标签", cx), cx))
+            .child(
+                footer().child(button("form-cancel", "取消").on_click(|_, window, cx| window.close_dialog(cx))).child(
+                    button("form-ok", "应用")
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                ),
+            )
+    }
+}
+
+// ---- 快捷键速查 ----
+
+pub struct ShortcutsDialog {
+    focus: FocusHandle,
+}
+
+impl Focusable for ShortcutsDialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ShortcutsDialog {
+    pub fn open(window: &mut Window, cx: &mut App) {
+        let dialog = cx.new(|cx| ShortcutsDialog { focus: cx.focus_handle() });
+        show("快捷键速查", &dialog, |_| false, window, cx);
+    }
+}
+
+impl Render for ShortcutsDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let rows = [
+            ("Ctrl+K", "搜索文件名和正文"),
+            ("Ctrl+N", "新增文件"),
+            ("Ctrl+V", "粘贴剪贴板截图（编辑 Markdown 时直接插入图片）"),
+            ("Ctrl+B", "折叠 / 展开左侧目录栏"),
+            ("Ctrl+F / F3 / Shift+F3", "文件内查找 / 下一处 / 上一处"),
+            ("Ctrl+O", "用外部软件打开当前文件"),
+            ("Ctrl+S", "保存正在编辑的文件"),
+            ("Ctrl+A", "在文件列表中全选"),
+            ("Ctrl+点击 / Shift+点击", "在文件列表中多选 / 连续区间选择"),
+            ("F2", "重命名当前选中的目录节点或文件"),
+            ("Delete", "删除当前选中的目录节点或文件（移入回收站）"),
+            ("F5", "立即重新扫描存放目录"),
+            ("Ctrl+/", "打开快捷键速查"),
+            ("Esc", "逐层关闭查找条、搜索、编辑、多选或返回"),
+        ];
+        div()
+            .id("shortcuts-dialog")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(div().max_h(px(400.)).overflow_y_scrollbar().flex().flex_col().children(rows.into_iter().map(
+                |(key, desc)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .py(px(6.))
+                        .border_b_1()
+                        .border_color(c.line)
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .flex_none()
+                                .font_family(gpui_kit::component::Theme::global(cx).mono_font_family.clone())
+                                .text_size(crate::theme::SMALL)
+                                .font_weight(bold())
+                                .child(key),
+                        )
+                        .child(div().flex_1().min_w_0().child(desc))
+                },
+            )))
+            .child(footer().child(button("shortcuts-close", "关闭").primary().on_click(|_, window, cx| {
+                window.close_dialog(cx);
+            })))
     }
 }

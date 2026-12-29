@@ -2,10 +2,11 @@
 
 use crate::{
     forms::{choose_folder, entry, field, footer, hold_focus, problem, text_field},
+    prefs::ThemeChoice,
     preview::when,
     store::Store,
     theme::{colors, note},
-    widgets::{Probe as _, button, heading},
+    widgets::{Probe as _, button, card, heading},
 };
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window,
@@ -22,6 +23,7 @@ use gpui_kit::{
 };
 use satchel_core::{Config, Moved, OldRoot, Permissions, Result, expand, printable};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -33,6 +35,12 @@ use std::{
 pub enum SettingsEvent {
     Back,
     Permissions(Permissions, String),
+    OpenWith(BTreeMap<String, String>),
+    OpenConfig(PathBuf),
+    OpenRoot(PathBuf),
+    Theme(ThemeChoice),
+    FontScale(f32),
+    CloseToTray(bool),
     ChangeRoot,
     DeleteOldRoot(PathBuf),
     Reindex,
@@ -42,6 +50,7 @@ struct Known {
     config: PathBuf,
     root: PathBuf,
     permissions: Permissions,
+    open_with: BTreeMap<String, String>,
     /// 读不出来时只影响这一项，开关照样能用。
     old: Result<Vec<OldRoot>, String>,
 }
@@ -53,6 +62,11 @@ pub struct SettingsPage {
     pub saving: bool,
     /// 正在删除的旧目录。
     deleting: Option<PathBuf>,
+    theme_choice: ThemeChoice,
+    font_scale: f32,
+    close_to_tray: bool,
+    new_ext: Option<Entity<InputState>>,
+    new_cmd: Option<Entity<InputState>>,
     _load: Task<()>,
 }
 
@@ -81,7 +95,25 @@ fn items(p: &Permissions) -> [Item; 5] {
 
 impl SettingsPage {
     pub fn new(store: Store) -> SettingsPage {
-        SettingsPage { store, known: None, saving: false, deleting: None, _load: Task::ready(()) }
+        SettingsPage {
+            store,
+            known: None,
+            saving: false,
+            deleting: None,
+            theme_choice: ThemeChoice::System,
+            font_scale: 1.0,
+            close_to_tray: true,
+            new_ext: None,
+            new_cmd: None,
+            _load: Task::ready(()),
+        }
+    }
+
+    pub fn set_appearance(&mut self, theme: ThemeChoice, font_scale: f32, close_to_tray: bool, cx: &mut Context<Self>) {
+        self.theme_choice = theme;
+        self.font_scale = font_scale;
+        self.close_to_tray = close_to_tray;
+        cx.notify();
     }
 
     /// 打开这一页，或配置可能有变化时调用。
@@ -90,9 +122,9 @@ impl SettingsPage {
         self._load = cx.spawn(async move |this, cx| {
             let read = async move {
                 store.run(|s| {
-                    let Config { path, permissions, .. } = s.config().clone();
+                    let Config { path, permissions, open_with, .. } = s.config().clone();
                     let old = s.old_roots().map_err(|e| e.to_string());
-                    Ok(Known { config: path, root: s.root().to_owned(), permissions, old })
+                    Ok(Known { config: path, root: s.root().to_owned(), permissions, open_with, old })
                 })
             };
             let known = cx.background_executor().spawn(read).await;
@@ -140,7 +172,7 @@ impl SettingsPage {
                 .child(div().flex_1().min_w_0().child(label).child(note(cx).child(hint)))
                 .child(switch)
         });
-        div().flex().flex_col().max_w(px(560.)).children(rows)
+        div().w_full().flex().flex_col().children(rows)
     }
 
     fn storage(&self, known: &Known, cx: &mut Context<Self>) -> Div {
@@ -167,6 +199,7 @@ impl SettingsPage {
                 )
         });
         let old = old.collect::<Vec<_>>();
+        let root_path = known.root.clone();
         let root = printable(&known.root.display().to_string());
         div()
             .flex()
@@ -180,6 +213,11 @@ impl SettingsPage {
                     .gap(px(12.))
                     .child(div().id("root").aria_label(root.clone()).test_support().min_w_0().child(root))
                     .child(
+                        button("open-root-dir", "打开目录").on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::OpenRoot(root_path.clone()))),
+                        ),
+                    )
+                    .child(
                         button("change-root", "更换")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::ChangeRoot))),
                     ),
@@ -188,43 +226,226 @@ impl SettingsPage {
             .children(old)
             .children(unreadable)
     }
+
+    fn appearance(&self, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let themes = ThemeChoice::ALL.into_iter().enumerate().map(|(i, choice)| {
+            let on = self.theme_choice == choice;
+            button(("theme", i), choice.label()).toggled(on).when(on, |b| b.border_color(c.ink)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.theme_choice = choice;
+                    cx.emit(SettingsEvent::Theme(choice));
+                    cx.notify();
+                },
+            ))
+        });
+        let scales = [(0.9_f32, "较小"), (1.0, "标准"), (1.1, "较大"), (1.2, "大")];
+        let sizes = scales.into_iter().enumerate().map(|(i, (scale, label))| {
+            let on = (self.font_scale - scale).abs() < 0.02;
+            button(("font-scale", i), label).toggled(on).when(on, |b| b.border_color(c.ink)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.font_scale = scale;
+                    cx.emit(SettingsEvent::FontScale(scale));
+                    cx.notify();
+                },
+            ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(note(cx).w(px(56.)).child("主题"))
+                    .children(themes),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(note(cx).w(px(56.)).child("字号"))
+                    .children(sizes),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(c.line)
+                    .child(
+                        div().flex_1().min_w_0().child("关闭窗口时最小化到系统托盘").child(
+                            note(cx).child("开启后点窗口关闭按钮会收起到托盘，退出请在托盘菜单选择“退出 Satchel”"),
+                        ),
+                    )
+                    .child(
+                        Switch::new("close-to-tray")
+                            .accessibility_label("关闭窗口时最小化到系统托盘")
+                            .checked(self.close_to_tray)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                this.close_to_tray = *on;
+                                cx.emit(SettingsEvent::CloseToTray(*on));
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn open_with_section(&mut self, known: &Known, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let ext_input = self.new_ext.get_or_insert_with(|| {
+            let input = entry("", window, cx);
+            input.update(cx, |i, cx| i.set_placeholder("类型或扩展名，如 md / py", window, cx));
+            input
+        });
+        let cmd_input = self.new_cmd.get_or_insert_with(|| {
+            let input = entry("", window, cx);
+            input.update(cx, |i, cx| i.set_placeholder("命令，如 kate / code", window, cx));
+            input
+        });
+        let (ext_input, cmd_input) = (ext_input.clone(), cmd_input.clone());
+        let current = known.open_with.clone();
+        let rows = current.iter().enumerate().map(|(i, (k, v))| {
+            let key = k.clone();
+            let mut without = current.clone();
+            without.remove(&key);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(5.))
+                .border_b_1()
+                .border_color(c.line)
+                .child(div().w(px(90.)).flex_none().child(k.clone()))
+                .child(div().flex_1().min_w_0().child(v.clone()))
+                .child(button(("open-with-del", i), "删除").disabled(self.saving).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.saving = true;
+                        cx.emit(SettingsEvent::OpenWith(without.clone()));
+                        cx.notify();
+                    },
+                )))
+        });
+        let add_map = current.clone();
+        let (ext_for_add, cmd_for_add) = (ext_input.clone(), cmd_input.clone());
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                note(cx)
+                    .child("按扩展名或类型（md / sql / code / json / html / log / csv / image / other）指定外部软件。"),
+            )
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(div().w(px(160.)).child(text_field(&ext_input, "open-with-ext", "类型或扩展名", cx)))
+                    .child(div().flex_1().min_w(px(160.)).child(text_field(&cmd_input, "open-with-cmd", "命令", cx)))
+                    .child(button("open-with-add", "添加").disabled(self.saving).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            let k = ext_for_add.read(cx).value().trim().trim_start_matches('.').to_lowercase();
+                            let v = cmd_for_add.read(cx).value().trim().to_owned();
+                            if k.is_empty() || v.is_empty() {
+                                return;
+                            }
+                            let mut next = add_map.clone();
+                            next.insert(k, v);
+                            ext_for_add.update(cx, |i, cx| i.set_value("", window, cx));
+                            cmd_for_add.update(cx, |i, cx| i.set_value("", window, cx));
+                            this.saving = true;
+                            cx.emit(SettingsEvent::OpenWith(next));
+                            cx.notify();
+                        },
+                    ))),
+            )
+    }
 }
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.viewport_size().width <= px(680.);
-        let section = |text: &str| heading(text).text_size(px(16.)).pt(px(14.));
-        let body = match &self.known {
+        let section = |text: &str| heading(text).text_size(px(15.));
+        let known_snapshot = self.known.as_ref().map(|r| {
+            r.as_ref().map(|k| Known {
+                config: k.config.clone(),
+                root: k.root.clone(),
+                permissions: k.permissions,
+                open_with: k.open_with.clone(),
+                old: k.old.clone(),
+            })
+        });
+        let body = match known_snapshot {
             None => div().child("正在读取设置……"),
             Some(Err(e)) => div().text_color(colors(cx).danger).child(e.clone()),
             Some(Ok(known)) => {
+                let config_path = known.config.clone();
                 let config = printable(&known.config.display().to_string());
+                let open_with_ui = self.open_with_section(&known, window, cx);
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(section("agent 权限"))
-                    .child(note(cx).child("只约束命令行，对所有 agent 和项目生效；你在界面上的操作不受限制。"))
-                    .child(self.switches(known, cx))
-                    .child(section("存放路径"))
-                    .child(self.storage(known, cx))
-                    .child(section("索引"))
+                    .gap(px(12.))
+                    .pt(px(6.))
+                    .pr(px(12.))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(note(cx).child("搜索结果不对时可以重建，不影响文件、标签和旧版本。"))
+                        card(cx)
+                            .p(px(14.))
+                            .gap(px(6.))
+                            .child(section("agent 权限"))
+                            .child(note(cx).child("只约束命令行，对所有 agent 和项目生效；你在界面上的操作不受限制。"))
+                            .child(self.switches(&known, cx)),
+                    )
+                    .child(card(cx).p(px(14.)).gap(px(6.)).child(section("存放路径")).child(self.storage(&known, cx)))
+                    .child(card(cx).p(px(14.)).gap(px(8.)).child(section("外观")).child(self.appearance(cx)))
+                    .child(card(cx).p(px(14.)).gap(px(8.)).child(section("外部打开方式")).child(open_with_ui))
+                    .child(
+                        card(cx)
+                            .p(px(14.))
+                            .gap(px(8.))
+                            .child(section("索引与配置文件"))
                             .child(
-                                button("reindex", "重建索引")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Reindex))),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        note(cx).flex_1().child("搜索结果不对时可以重建，不影响文件、标签和旧版本。"),
+                                    )
+                                    .child(
+                                        button("reindex", "重建索引")
+                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Reindex))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .pt(px(6.))
+                                    .border_t_1()
+                                    .border_color(colors(cx).line)
+                                    .child(note(cx).flex_1().child(config))
+                                    .child(button("open-config", "打开配置文件").on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.emit(SettingsEvent::OpenConfig(config_path.clone()));
+                                        },
+                                    ))),
                             ),
                     )
-                    .child(section("配置文件"))
-                    .child(note(cx).child(format!(
-                        "{config}。用什么软件打开文件，在里面的 [open_with] 一节写，例如 md = \"kate\"。"
-                    )))
             }
         };
         div().id("settings-page").test_support().size_full().child(

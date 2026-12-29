@@ -38,6 +38,7 @@ gpui-kit = { version = "=0.9.1", features = [
 ] }
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 jiff = { version = "=0.2.42", features = ["serde"] }
+ksni = { version = "=0.3.8", default-features = false, features = ["async-io", "blocking"] }
 libc = "=0.2.192"
 memchr = "=2.8.4"
 notify = "=8.2.2"

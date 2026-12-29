@@ -11,21 +11,35 @@ use crate::kind::Kind;
 gpui_kit::assets::icon_assets!(
     Icons,
     [
+        ArrowUpDown,
         Bell,
+        ChevronDown,
+        ChevronRight,
+        Columns2,
+        Copy,
         Database,
+        Ellipsis,
+        Eye,
         FileCode,
         FileSymlink,
         FileText,
         Folder,
         FolderGit2,
+        FolderOpen,
         Image,
+        Keyboard,
         Menu,
+        Minus,
+        PanelLeft,
+        Plus,
         RefreshCw,
         Search,
         Settings,
         SquareTerminal,
         Table,
         Trash,
+        ZoomIn,
+        ZoomOut,
     ]
 );
 
@@ -67,6 +81,27 @@ pub fn file_icon(name: &str) -> IconName {
         Kind::Image => IconName::Image,
         Kind::External => IconName::FileSymlink,
     }
+}
+
+/// 按文件类型返回克制的语义图标颜色，提高列表扫读效率。
+pub fn file_icon_color(name: &str, dark: bool) -> gpui_kit::Hsla {
+    let hex = match (Kind::of(name), dark) {
+        (Kind::Markdown, false) => 0x2563eb,
+        (Kind::Markdown, true) => 0x60a5fa,
+        (Kind::Sql, false) => 0x0d9488,
+        (Kind::Sql, true) => 0x2dd4bf,
+        (Kind::Code | Kind::Json | Kind::Html, false) => 0x7c3aed,
+        (Kind::Code | Kind::Json | Kind::Html, true) => 0xa78bfa,
+        (Kind::Csv, false) => 0x15803d,
+        (Kind::Csv, true) => 0x4ade80,
+        (Kind::Image, false) => 0xdb2777,
+        (Kind::Image, true) => 0xf472b6,
+        (Kind::External, false) => 0xc2410c,
+        (Kind::External, true) => 0xfb923c,
+        (Kind::Log | Kind::Other, false) => 0x64748b,
+        (Kind::Log | Kind::Other, true) => 0x94a3b8,
+    };
+    gpui_kit::rgb(hex).into()
 }
 
 #[cfg(test)]

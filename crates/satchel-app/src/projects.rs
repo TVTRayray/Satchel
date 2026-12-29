@@ -4,7 +4,7 @@ use crate::{
     forms::{choose_folder, entry, field, footer, hold_focus, problem, text_field},
     store::Store,
     theme::{bold, colors, note},
-    widgets::{Probe as _, blank, button, heading},
+    widgets::{Probe as _, blank, button, card, heading},
 };
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Task, Window,
@@ -32,6 +32,8 @@ use std::{
 pub enum ProjectsEvent {
     /// 窄窗口里回到文件列表。
     Back,
+    /// 跳转到该项目的资料列表。
+    Open(ProjectName),
     /// 登记新项目，或给已有资料的项目补上登记。
     Register(Option<ProjectName>),
     Edit(Project),
@@ -142,7 +144,7 @@ impl ProjectsPage {
     }
 }
 
-/// 一个项目占一块：名称和按钮一行，下面是代码目录或说明。
+/// 一个项目占一张直角卡片：名称和按钮一行，下面是代码目录或说明。
 fn block(name: &ProjectName, extra: impl Into<SharedString>, cx: &App) -> (gpui_kit::Div, gpui_kit::Div) {
     let title = format!("{} / {}", printable(&name.client), printable(&name.name));
     let line = div()
@@ -152,7 +154,7 @@ fn block(name: &ProjectName, extra: impl Into<SharedString>, cx: &App) -> (gpui_
         .gap(px(8.))
         .child(div().min_w_0().font_weight(bold()).child(title))
         .child(note(cx).flex_1().child(extra.into()));
-    (div().flex().flex_col().gap(px(4.)).py(px(12.)).border_b_1().border_color(colors(cx).line), line)
+    (card(cx).p(px(14.)).gap(px(6.)), line)
 }
 
 impl Render for ProjectsPage {
@@ -167,8 +169,12 @@ impl Render for ProjectsPage {
         let mut dirs = 0;
         for (i, project) in overview.projects.iter().enumerate() {
             let (body, line) = block(&project.name, count(&project.name), cx);
-            let (edit, name) = (project.clone(), project.name.clone());
+            let (edit, name, open_name) = (project.clone(), project.name.clone(), project.name.clone());
             let line = line
+                .child(
+                    button(("project-open", i), "查看文件")
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(ProjectsEvent::Open(open_name.clone())))),
+                )
                 .child(
                     button(("project-edit", i), "编辑")
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ProjectsEvent::Edit(edit.clone())))),
@@ -205,7 +211,7 @@ impl Render for ProjectsPage {
         let list = if rows.is_empty() {
             blank("还没有登记项目", "点“登记项目”，选好代码目录就可以了。", cx).into_any_element()
         } else {
-            div().flex().flex_col().children(rows).into_any_element()
+            div().w_full().flex().flex_col().gap(px(10.)).pt(px(4.)).pr(px(12.)).children(rows).into_any_element()
         };
         div()
             .id("projects-page")

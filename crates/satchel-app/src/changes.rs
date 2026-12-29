@@ -1,22 +1,26 @@
 //! 主窗口里的改动：新增、改名、删除、恢复、清理，以及离开编辑之前的询问、结果提示和撤销。
 
 use crate::{
-    forms::{self, AddEvent, AddForm, Ask, Choice, MoveForm, NO_PICTURE, NameForm, Preset, Relocated, Spot},
-    history,
+    forms::{
+        self, AddEvent, AddForm, Ask, BatchMoveForm, BatchTagForm, Choice, MoveForm, NO_PICTURE, NameForm, Preset,
+        Relocated, Spot, TaskMoveForm,
+    },
+    history, kind,
+    listing::Place,
     load::size,
     preview::PreviewEvent,
     projects::{ProjectForm, ProjectsEvent, Registered},
     settings::{RootEvent, RootForm, SettingsEvent},
     shell::{Page, Shell},
-    theme::colors,
+    theme::{self, colors},
     trash::TrashEvent,
     widgets::{Probe as _, button},
 };
 use gpui_kit::{
     Context, IntoElement, Role, Subscription, Task, WeakEntity, Window, component::WindowExt as _, div, prelude::*, px,
 };
-use satchel_core::{Cleanup, Error, FileInfo, Project, ProjectName, Satchel, Target};
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use satchel_core::{Cleanup, Destination, Error, FileInfo, Project, ProjectName, Satchel, Target};
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, time::Duration};
 
 type Then = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
 /// 撤销要做的事。做完后转到返回的那个文件。
@@ -100,18 +104,22 @@ impl Shell {
             .min_w_0()
             .when(toast.failed, |d| d.text_color(c.danger))
             .child(toast.text.clone());
+        let stripe = if toast.failed { c.danger } else { c.accent };
         let bar = div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(12.))
             .max_w(px(640.))
-            .px(px(14.))
-            .py(px(8.))
+            .pl(px(17.))
+            .pr(px(14.))
+            .py(px(9.))
             .border_1()
             .border_color(c.strong_line)
-            .bg(c.paper)
+            .bg(c.card)
             .shadow_md()
             .occlude()
+            .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(stripe))
             .child(text)
             .children(undo)
             .child(close);
@@ -208,6 +216,10 @@ impl Shell {
 
     /// 关闭窗口之前问一声。返回能不能现在就关。
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let size = window.viewport_size();
+        self.prefs.window_width = Some(f32::from(size.width));
+        self.prefs.window_height = Some(f32::from(size.height));
+        self.prefs.save();
         if self.changes.moving {
             self.say("正在更换存放路径，完成后再关窗口", None, window, cx);
             return false;
@@ -226,6 +238,10 @@ impl Shell {
                     window.focus(&this.list_focus, cx);
                     cx.notify();
                 });
+            }
+            PreviewEvent::Navigate(place) => {
+                let place = place.clone();
+                self.go(place, window, cx);
             }
             PreviewEvent::Relocate => {
                 self.guard(window, cx, |this, window, cx| this.relocate(window, cx));
@@ -332,6 +348,11 @@ impl Shell {
         self.add_form(window, cx, |_, _, _| {});
     }
 
+    pub fn add_in_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(place, window, cx);
+        self.add(window, cx);
+    }
+
     pub fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.add_form(window, cx, |form, window, cx| form.add_paths(paths, window, cx));
     }
@@ -341,6 +362,465 @@ impl Shell {
             Some(picture) => self.add_form(window, cx, |form, window, cx| form.add_picture(picture, window, cx)),
             None => self.say(NO_PICTURE, None, window, cx),
         }
+    }
+
+    // ---- 左侧目录树管理（增、删、改名、移动） ----
+
+    pub fn create_task_in(&mut self, project: ProjectName, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.entity().downgrade();
+        let prompt = format!("在“{} / {}”下新建任务：", project.client, project.name);
+        NameForm::open_labeled(
+            "新建任务",
+            prompt,
+            "任务名称",
+            String::new(),
+            "新建",
+            move |task, window, cx| {
+                _ = shell.update(cx, |this, cx| {
+                    let (p, t) = (project.clone(), task.clone());
+                    this.perform(
+                        window,
+                        cx,
+                        move |s| s.create_task(&p, &t),
+                        move |this, (), window, cx| {
+                            this.expanded_projects.insert(project.clone());
+                            this.go(Place::Task(project, task.clone()), window, cx);
+                            this.say(format!("已新建任务“{task}”"), None, window, cx);
+                        },
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn rename_or_move_task(
+        &mut self,
+        project: ProjectName,
+        task: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overview) = self.overview.clone() else { return };
+        let shell = cx.entity().downgrade();
+        let (from_p, from_t) = (project.clone(), task.clone());
+        TaskMoveForm::open(
+            overview,
+            project,
+            task,
+            move |to_p, to_t, window, cx| {
+                _ = shell.update(cx, |this, cx| {
+                    let (fp, ft, tp, tt) = (from_p.clone(), from_t.clone(), to_p.clone(), to_t.clone());
+                    this.perform(
+                        window,
+                        cx,
+                        move |s| s.move_task(&fp, &ft, &tp, &tt),
+                        move |this, (), window, cx| {
+                            this.expanded_projects.insert(to_p.clone());
+                            this.go(Place::Task(to_p, to_t.clone()), window, cx);
+                            this.say(format!("已移动到任务“{to_t}”"), None, window, cx);
+                        },
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn drop_move_task(
+        &mut self,
+        from_project: ProjectName,
+        from_task: String,
+        to_project: ProjectName,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from_project == to_project {
+            return;
+        }
+        let (fp, ft, tp, tt) = (from_project, from_task.clone(), to_project.clone(), from_task);
+        self.perform(
+            window,
+            cx,
+            move |s| s.move_task(&fp, &ft, &tp, &tt),
+            move |this, (), window, cx| {
+                this.expanded_projects.insert(to_project.clone());
+                this.say(format!("已将任务移至 {} / {}", to_project.client, to_project.name), None, window, cx);
+            },
+        );
+    }
+
+    pub fn ask_delete_task(&mut self, project: ProjectName, task: String, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.overview.as_ref().map_or(0, |o| {
+            o.files.iter().filter(|f| f.client == project.client && f.project == project.name && f.task == task).count()
+        });
+        let text = if count == 0 {
+            format!("空任务“{task}”会被直接删除。")
+        } else {
+            format!("任务“{task}”里的 {count} 个文件会移入回收站（可随时恢复），随后删除该任务目录。")
+        };
+        let shell = cx.entity().downgrade();
+        let act = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            _ = shell.update(cx, |this, cx| {
+                this.guard(window, cx, move |this, window, cx| {
+                    let (p, t, name) = (project.clone(), task.clone(), task.clone());
+                    this.perform(
+                        window,
+                        cx,
+                        move |s| s.delete_task(&p, &t),
+                        move |this, n, window, cx| {
+                            let msg = if n == 0 {
+                                format!("已删除任务“{name}”")
+                            } else {
+                                format!("已删除任务“{name}”，{n} 个文件已移入回收站")
+                            };
+                            this.say(msg, None, window, cx);
+                        },
+                    );
+                });
+            });
+        };
+        Ask::open(
+            "删除任务？",
+            text,
+            vec![Choice::cancel(), Choice::new("ask-del-task", "删除任务", act).danger()],
+            window,
+            cx,
+        );
+    }
+
+    pub fn edit_project_by_name(&mut self, name: ProjectName, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.overview.as_ref().and_then(|o| o.projects.iter().find(|p| p.name == name).cloned());
+        match existing {
+            Some(project) => self.project_form(Some(project), None, window, cx),
+            None => self.project_form(None, Some(name), window, cx),
+        }
+    }
+
+    pub fn register_for_client(&mut self, client: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_form(None, Some(ProjectName { client, name: String::new() }), window, cx);
+    }
+
+    pub fn ask_delete_project(&mut self, name: ProjectName, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self
+            .overview
+            .as_ref()
+            .map_or(0, |o| o.files.iter().filter(|f| f.client == name.client && f.project == name.name).count());
+        let shown = format!("{} / {}", name.client, name.name);
+        let text = format!("“{shown}”的 {count} 个文件会移入回收站（可随时恢复），同时取消项目登记并去掉提交前检查。");
+        let shell = cx.entity().downgrade();
+        let act = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            _ = shell.update(cx, |this, cx| {
+                this.guard(window, cx, move |this, window, cx| {
+                    let target = name.clone();
+                    let label = shown.clone();
+                    this.manage(
+                        window,
+                        cx,
+                        move |s| s.delete_project(&target),
+                        move |(n, notes)| {
+                            let msg = if n == 0 {
+                                format!("已删除项目 {label}")
+                            } else {
+                                format!("已删除项目 {label}，{n} 个文件已移入回收站")
+                            };
+                            (msg, notes)
+                        },
+                    );
+                });
+            });
+        };
+        Ask::open(
+            "删除项目？",
+            text,
+            vec![Choice::cancel(), Choice::new("ask-del-project", "删除项目", act).danger()],
+            window,
+            cx,
+        );
+    }
+
+    pub fn rename_client_dialog(&mut self, client: String, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.entity().downgrade();
+        let from = client.clone();
+        NameForm::open_labeled(
+            "重命名客户",
+            format!("将客户“{client}”下的所有项目移至新客户名："),
+            "客户名称",
+            client,
+            "重命名",
+            move |to, window, cx| {
+                _ = shell.update(cx, |this, cx| {
+                    let (f, t, label) = (from.clone(), to.clone(), to.clone());
+                    this.perform(
+                        window,
+                        cx,
+                        move |s| s.rename_client(&f, &t),
+                        move |this, n, window, cx| {
+                            if n > 0 {
+                                this.go(Place::Client(label.clone()), window, cx);
+                                this.say(format!("已重命名为“{label}”（共 {n} 个项目）"), None, window, cx);
+                            }
+                        },
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn ask_delete_client(&mut self, client: String, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.overview.as_ref().map_or(0, |o| o.files.iter().filter(|f| f.client == client).count());
+        let text = format!("客户“{client}”下所有项目的 {count} 个文件都会移入回收站，并取消所有项目登记。");
+        let shell = cx.entity().downgrade();
+        let act = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            _ = shell.update(cx, |this, cx| {
+                this.guard(window, cx, move |this, window, cx| {
+                    let target = client.clone();
+                    let label = client.clone();
+                    this.manage(
+                        window,
+                        cx,
+                        move |s| s.delete_client(&target),
+                        move |(n, notes)| (format!("已删除客户“{label}”，{n} 个文件已移入回收站"), notes),
+                    );
+                });
+            });
+        };
+        Ask::open(
+            "删除客户？",
+            text,
+            vec![Choice::cancel(), Choice::new("ask-del-client", "删除客户", act).danger()],
+            window,
+            cx,
+        );
+    }
+
+    pub fn reveal_place_in_fm(&mut self, place: &Place, cx: &mut Context<Self>) {
+        let Some(overview) = &self.overview else { return };
+        let path = match place {
+            Place::All => overview.root.clone(),
+            Place::Client(c) => overview.root.join(c),
+            Place::Project(p) => overview.root.join(&p.client).join(&p.name),
+            Place::Task(p, t) => overview.root.join(&p.client).join(&p.name).join(t),
+        };
+        if let Err(e) = kind::open_folder(&path) {
+            self.fail(e, cx);
+        }
+    }
+
+    pub fn reveal_file_in_fm(&mut self, file: &FileInfo, cx: &mut Context<Self>) {
+        if let Err(e) = kind::open_folder(&file.path) {
+            self.fail(e, cx);
+        }
+    }
+
+    // ---- 批量文件操作 & 拖拽移动 ----
+
+    pub fn move_files_to_place(
+        &mut self,
+        file_ids: Vec<String>,
+        target: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (project, task) = match target {
+            Place::Project(p) => (p, None),
+            Place::Task(p, t) => (p, Some(t)),
+            _ => return,
+        };
+        let Some(overview) = &self.overview else { return };
+        let files: Vec<FileInfo> = overview.files.iter().filter(|f| file_ids.contains(&f.id)).cloned().collect();
+        if files.is_empty() {
+            return;
+        }
+        let dest_label = match &task {
+            Some(t) => format!("{} / {} / {t}", project.client, project.name),
+            None => format!("{} / {}", project.client, project.name),
+        };
+        self.perform(
+            window,
+            cx,
+            move |s| {
+                let mut moved = 0usize;
+                for file in &files {
+                    let dest = Destination {
+                        project: Some(project.clone())
+                            .filter(|p| (&p.client, &p.name) != (&file.client, &file.project)),
+                        task: task.clone().filter(|t| *t != file.task),
+                        usage: None,
+                        name: None,
+                    };
+                    if dest.project.is_some() || dest.task.is_some() {
+                        s.relocate(&history::target(file), &dest)?;
+                        moved += 1;
+                    }
+                }
+                Ok(moved)
+            },
+            move |this, moved, window, cx| {
+                if moved > 0 {
+                    this.selected_ids.clear();
+                    this.say(format!("已将 {moved} 个文件移至 {dest_label}"), None, window, cx);
+                }
+            },
+        );
+    }
+
+    pub fn batch_move_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overview) = self.overview.clone() else { return };
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let files: Vec<FileInfo> = overview.files.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
+        let count = files.len();
+        let preset = self.preset();
+        let shell = cx.entity().downgrade();
+        BatchMoveForm::open(
+            overview,
+            preset,
+            count,
+            move |project, task, usage, window, cx| {
+                _ = shell.update(cx, |this, cx| {
+                    this.perform(
+                        window,
+                        cx,
+                        move |s| {
+                            let mut moved = 0usize;
+                            for file in &files {
+                                let dest = Destination {
+                                    project: Some(project.clone())
+                                        .filter(|p| (&p.client, &p.name) != (&file.client, &file.project)),
+                                    task: Some(task.clone()).filter(|t| *t != file.task),
+                                    usage: usage.filter(|u| Some(*u) != file.usage),
+                                    name: None,
+                                };
+                                if dest.project.is_some() || dest.task.is_some() || dest.usage.is_some() {
+                                    s.relocate(&history::target(file), &dest)?;
+                                    moved += 1;
+                                }
+                            }
+                            Ok(moved)
+                        },
+                        |this, moved, window, cx| {
+                            this.selected_ids.clear();
+                            this.say(format!("已移动 {moved} 个文件"), None, window, cx);
+                        },
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn batch_tag_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overview) = self.overview.clone() else { return };
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let files: Vec<FileInfo> = overview.files.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
+        let count = files.len();
+        let shell = cx.entity().downgrade();
+        BatchTagForm::open(
+            &overview,
+            count,
+            move |add, remove, window, cx| {
+                if add.is_empty() && remove.is_empty() {
+                    return;
+                }
+                _ = shell.update(cx, |this, cx| {
+                    this.perform(
+                        window,
+                        cx,
+                        move |s| {
+                            let mut changed = 0usize;
+                            for file in &files {
+                                if s.tag(&history::target(file), &add, &remove)?.changed {
+                                    changed += 1;
+                                }
+                            }
+                            Ok(changed)
+                        },
+                        |this, changed, window, cx| {
+                            this.say(format!("已更新 {changed} 个文件的标签"), None, window, cx);
+                        },
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn batch_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overview) = self.overview.clone() else { return };
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        let files: Vec<FileInfo> = overview.files.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
+        if files.is_empty() {
+            return;
+        }
+        self.guard(window, cx, move |this, window, cx| {
+            this.perform(
+                window,
+                cx,
+                move |s| {
+                    let mut count = 0usize;
+                    for file in &files {
+                        s.delete(&history::target(file))?;
+                        count += 1;
+                    }
+                    Ok(count)
+                },
+                |this, count, window, cx| {
+                    this.selected_ids.clear();
+                    this.say(format!("已将 {count} 个文件移入回收站"), None, window, cx);
+                },
+            );
+        });
+    }
+
+    pub fn relocate_file(&mut self, file: FileInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overview) = self.overview.clone() else { return };
+        let store = self.store.clone();
+        let form = cx.new(|cx| MoveForm::new(store, overview, file, window, cx));
+        self.changes._form = Some(cx.subscribe_in(&form, window, |this, _, event, window, cx| {
+            let Relocated { before, after } = event;
+            this.request_refresh();
+            if (&before.path, &before.tags) == (&after.path, &after.tags) {
+                return;
+            }
+            this.changes.reveal = Some(Reveal { id: after.id.clone(), edit: false });
+            this.say("已保存", put_back(before, after), window, cx);
+        }));
+        forms::show("改名、移动和标签", &form, |form| form.busy, window, cx);
+    }
+
+    pub fn delete_file(&mut self, file: FileInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.guard(window, cx, move |this, window, cx| {
+            let target = history::target(&file);
+            this.perform(
+                window,
+                cx,
+                move |s| s.delete(&target),
+                move |this, entry, window, cx| {
+                    this.selected_ids.remove(&file.id);
+                    if this.selected.as_deref() == Some(&file.id) {
+                        this.selected = None;
+                        this.detail_open = false;
+                        this.preview.update(cx, |p, cx| p.show(None, window, cx));
+                        window.focus(&this.list_focus, cx);
+                    }
+                    let id = entry.trash_id;
+                    let undo: Undo = Box::new(move |s| s.restore(&id, None));
+                    this.say(format!("“{}”已移入回收站", file.name), Some(undo), window, cx);
+                },
+            );
+        });
     }
 
     // ---- 改动选中的文件 ----
@@ -441,6 +921,10 @@ impl Shell {
     pub fn projects_event(&mut self, event: &ProjectsEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             ProjectsEvent::Back => self.page = Page::Files,
+            ProjectsEvent::Open(name) => {
+                self.expanded_projects.insert(name.clone());
+                self.go(Place::Project(name.clone()), window, cx);
+            }
             ProjectsEvent::Register(name) => self.register(name.clone(), window, cx),
             ProjectsEvent::Edit(project) => self.project_form(Some(project.clone()), None, window, cx),
             ProjectsEvent::Unregister { name, broken } => self.ask_unregister(name.clone(), *broken, window, cx),
@@ -532,6 +1016,45 @@ impl Shell {
                     },
                 );
             }
+            SettingsEvent::OpenWith(map) => {
+                let map = map.clone();
+                self.attempt(
+                    window,
+                    cx,
+                    move |s| s.set_open_with(map),
+                    |this, result, window, cx| {
+                        match result {
+                            Ok(()) => this.say("外部打开方式已保存", None, window, cx),
+                            Err(e) => this.fail(format!("没有保存：{e}"), cx),
+                        }
+                        this.settings.update(cx, |p, cx| p.show(cx));
+                    },
+                );
+            }
+            SettingsEvent::OpenConfig(path) => {
+                if let Err(e) = kind::Opener::of("config.toml", &BTreeMap::new()).run(path) {
+                    self.fail(e, cx);
+                }
+            }
+            SettingsEvent::OpenRoot(path) => {
+                if let Err(e) = kind::open_folder(path) {
+                    self.fail(e, cx);
+                }
+            }
+            SettingsEvent::Theme(choice) => {
+                self.prefs.theme = *choice;
+                self.prefs.save();
+                theme::apply_choice(self.prefs.theme, self.prefs.font_scale, window.appearance(), cx);
+            }
+            SettingsEvent::FontScale(scale) => {
+                self.prefs.font_scale = *scale;
+                self.prefs.save();
+                theme::apply_choice(self.prefs.theme, self.prefs.font_scale, window.appearance(), cx);
+            }
+            SettingsEvent::CloseToTray(on) => {
+                self.prefs.close_to_tray = *on;
+                self.prefs.save();
+            }
             SettingsEvent::ChangeRoot => self.change_root(window, cx),
             SettingsEvent::DeleteOldRoot(path) => self.ask_delete_root(path.clone(), window, cx),
             SettingsEvent::Reindex => {
@@ -598,6 +1121,31 @@ impl Shell {
         match event {
             TrashEvent::Back => self.page = Page::Files,
             TrashEvent::Restore { id, name } => self.restore(id.clone(), name.clone(), None, window, cx),
+            TrashEvent::RestoreMany(items) => {
+                let items = items.clone();
+                self.perform(
+                    window,
+                    cx,
+                    move |s| {
+                        let mut ok = 0usize;
+                        let mut skipped = 0usize;
+                        for (id, _) in &items {
+                            match s.restore(id, None) {
+                                Ok(_) => ok += 1,
+                                Err(_) => skipped += 1,
+                            }
+                        }
+                        Ok((ok, skipped))
+                    },
+                    |this, (ok, skipped), window, cx| {
+                        if skipped == 0 {
+                            this.say(format!("已恢复 {ok} 个文件"), None, window, cx);
+                        } else {
+                            this.fail(format!("已恢复 {ok} 个文件，另有 {skipped} 个因原位置同名等原因未恢复"), cx);
+                        }
+                    },
+                );
+            }
             TrashEvent::Purge { ids, all } => self.ask_purge(ids.clone(), *all, window, cx),
             TrashEvent::Clean(plan) => self.ask_clean(plan.clone(), window, cx),
         }
