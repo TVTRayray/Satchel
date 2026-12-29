@@ -500,7 +500,7 @@ impl Layout {
 
     // ---- 目录与路径 ----
 
-    fn ensure_dir(&self, dir: &Path) -> Result<()> {
+    pub(crate) fn ensure_dir(&self, dir: &Path) -> Result<()> {
         match fs::create_dir(dir) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_real_dir(dir),
             other => other.at("新建目录", dir),

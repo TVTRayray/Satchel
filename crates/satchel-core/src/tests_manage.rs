@@ -764,3 +764,58 @@ fn tasks_with_anything_else_are_left_alone() {
         assert!(extra.exists(), "{task}");
     }
 }
+
+#[test]
+fn task_project_and_client_tree_management() {
+    let f = Fixture::new();
+    let p1: ProjectName = "甲方/报表".parse().unwrap();
+    let p2: ProjectName = "乙方/接口".parse().unwrap();
+
+    // 新建空任务并持久化在扫描结果里。
+    f.human().create_task(&p1, "需求整理").unwrap();
+    assert!(f.human().overview().unwrap().tasks.contains(&(p1.clone(), "需求整理".into())));
+    assert_eq!(code(f.human().create_task(&p1, "需求整理")), "already_exists");
+    assert_eq!(code(f.agent().create_task(&p1, "别建")), "permission_denied");
+
+    // 放入文件、删除其中一个进回收站，然后改名/跨项目移动任务。
+    f.add("a.md", "内容一");
+    let gone = f.add("b.md", "内容二");
+    let trashed = f.human().delete(&target(&gone.id)).unwrap();
+    // 回收站可预览内容。
+    let (entry, mut file, size) = f.human().read_trash(&trashed.trash_id).unwrap();
+    assert_eq!(entry.name, "b.md");
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut file, &mut buf).unwrap();
+    assert_eq!((buf.as_str(), size), ("内容二", "内容二".len() as u64));
+
+    f.human().move_task(&p1, "日报", &p2, "迁移后的日报").unwrap();
+    let ov = f.human().overview().unwrap();
+    assert!(ov.files.iter().any(|x| x.client == "乙方" && x.project == "接口" && x.task == "迁移后的日报"));
+    assert!(
+        ov.trash.iter().any(|t| t.client == "乙方" && t.project == "接口" && t.original.starts_with("迁移后的日报/"))
+    );
+
+    // 删除任务把里面的文件送进回收站。
+    let trashed_n = f.human().delete_task(&p2, "迁移后的日报").unwrap();
+    assert_eq!(trashed_n, 1);
+    assert!(!f.human().overview().unwrap().tasks.contains(&(p2.clone(), "迁移后的日报".into())));
+
+    // 客户改名与删除。
+    f.human().rename_client("甲方", "丙方").unwrap();
+    let ov = f.human().overview().unwrap();
+    assert!(ov.projects.iter().any(|p| p.name.client == "丙方" && p.name.name == "报表"));
+    let (n, notes) = f.human().delete_client("丙方").unwrap();
+    assert_eq!(n, 0);
+    assert!(notes.is_empty());
+    assert!(!f.human().overview().unwrap().projects.iter().any(|p| p.name.client == "丙方"));
+
+    // open_with 配置保存。
+    f.write_config(&format!("root = {:?}\n", f.dir("store")));
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("md".into(), "kate".into());
+    map.insert(".CSV".into(), "libreoffice --calc".into());
+    f.human().set_open_with(map).unwrap();
+    let cfg = Config::read(f.dir("config.toml")).unwrap();
+    assert_eq!(cfg.open_with.get("md").map(String::as_str), Some("kate"));
+    assert_eq!(cfg.open_with.get("csv").map(String::as_str), Some("libreoffice --calc"));
+}

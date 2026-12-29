@@ -107,6 +107,13 @@ impl Config {
         })
     }
 
+    pub(crate) fn save_open_with(&self, open_with: &BTreeMap<String, String>) -> Result<()> {
+        self.rewrite(|doc| {
+            set_open_with(doc, open_with);
+            Ok(())
+        })
+    }
+
     fn rewrite(&self, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
         // 配置文件可能是指向别处的链接，改它指向的那个，不把链接换成普通文件。
         let path = self.path.canonicalize().at("打开配置", &self.path)?;
@@ -147,6 +154,30 @@ fn set_permissions(doc: &mut DocumentMut, p: Permissions) {
         [("add", p.add), ("view", p.view), ("edit", p.edit), ("delete", p.delete), ("cross_project", p.cross_project)];
     for (key, on) in values {
         put(&mut section[key], on.into());
+    }
+}
+
+fn set_open_with(doc: &mut DocumentMut, open_with: &BTreeMap<String, String>) {
+    let cleaned: BTreeMap<String, String> = open_with
+        .iter()
+        .map(|(k, v)| (k.trim().trim_start_matches('.').to_lowercase(), v.trim().to_owned()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        doc.remove("open_with");
+        return;
+    }
+    let section = doc.entry("open_with").or_insert(Item::Table(Table::new()));
+    if let Some(table) = section.as_table_mut() {
+        let keys: Vec<String> = table.iter().map(|(k, _)| k.to_owned()).collect();
+        for key in keys {
+            if !cleaned.contains_key(&key) {
+                table.remove(&key);
+            }
+        }
+        for (k, v) in cleaned {
+            put(&mut table[&k], v.into());
+        }
     }
 }
 

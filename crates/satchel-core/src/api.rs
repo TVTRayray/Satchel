@@ -1351,6 +1351,20 @@ impl Satchel {
         Ok(TrashList { entries, unreadable: self.visible_broken(broken, only.as_ref()) })
     }
 
+    /// 打开回收站里的一个文件用于预览。返回后已不占锁。
+    pub fn read_trash(&self, trash_id: &str) -> Result<(TrashEntry, File, u64)> {
+        self.only_human("预览回收站文件")?;
+        let _session = self.begin()?;
+        let (items, _) = self.layout.trash()?;
+        let item = items
+            .iter()
+            .find(|t| t.id == trash_id && t.present)
+            .ok_or_else(|| Error::NotFound(format!("回收站里没有编号 {trash_id:?}")))?;
+        let handle = fsx::open_plain(&item.content).at("读取回收站文件", &item.content)?;
+        let size = handle.metadata().at("读取回收站文件", &item.content)?.len();
+        Ok((trash_entry(&item.id, &item.record, &item.path), handle, size))
+    }
+
     /// 恢复到原位置；`name` 可改用另一个文件名。位置已被占用时拒绝，回收站里的内容不动。
     pub fn restore(&self, trash_id: &str, name: Option<&str>) -> Result<FileInfo> {
         self.check_switch(Action::Delete)?;
